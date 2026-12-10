@@ -12,6 +12,9 @@ set(msg_files
 )
 
 set(srv_files
+  "srv/Acknowledge.srv"
+  "srv/Calibrate.srv"
+  "srv/MaintenanceMove.srv"
   "srv/SetHoldingTorque.srv"
 )
 

@@ -1,0 +1,18 @@
+# Maintenance channel: home the gripper, measuring first and committing last.
+#
+# Never used by normal programs. The stop is found at low torque without
+# losing the old reference, checked against the last calibration record where
+# there is one, and only then committed. A rejected run changes nothing on the
+# servo, releases torque, and says why. Refused before anything moves while the
+# servo reports a fault or is driving a hold.
+
+# The caller's statement that nothing is between the fingers. Required when
+# there is no record in this servo's reference to check the stop against
+# (first calibration, finger refit after a finger-service drive, new servo),
+# and to accept a stop outside the tolerance of the recorded one.
+bool jaws_empty
+---
+bool success
+string message
+# Numbered progress lines, in order (the same lines the driver logs).
+string[] steps

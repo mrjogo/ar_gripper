@@ -21,10 +21,11 @@ no hardware and no ROS:
         assert gripper.get_position("ticks") < 200       # open
         # bus[-1].trace holds every servo packet that was written
 
-For a fresh homing/calibration run instead of the default "reuse a saved
-position" path, pass ``saved_position=None`` with a ``load_sequence`` that lets
-the homing loop find contact, e.g. ``mock_gripper(saved_position=None,
-load_sequence=[5, 15, 15, 0])``.
+The default comes up calibrated (a valid record matching the fake servo is
+seeded). For an uncalibrated start, pass ``calibrated=False``; to then run a
+real calibration, give a ``load_sequence`` that lets the homing loop find
+contact, e.g. ``mock_gripper(calibrated=False, load_sequence=[5, 15, 15, 0])``
+and ``gripper.calibrate(jaws_empty=True)``.
 
 Lower-level building blocks (``FakeServo``, ``FakeSerial``, ``FakeTime``,
 ``FrozenTime``, ``install_fake_serial``, ``loopback_bus``) are exposed for finer
@@ -44,13 +45,15 @@ __all__ = [
     "install_fake_serial",
     "install_ros_node_loopback",
     "loopback_bus",
+    "make_ready",
     "mock_gripper",
+    "valid_record_for",
 ]
 
 # present_load reads that let Gripper.calibrate()'s homing loop find contact
-# (>= 10) and then retreat until there is no load (0), so a fresh mock startup
-# rehomes deterministically through the *real* calibration routine (mirrors the
-# mock_gripper(saved_position=None, load_sequence=...) example above).
+# (>= 10) and then retreat until there is no load (0), so a mock calibration
+# runs deterministically through the *real* calibration routine (mirrors the
+# mock_gripper(calibrated=False, load_sequence=...) example above).
 HOMING_LOAD_SEQUENCE = (5, 15, 15, 0)
 
 
@@ -103,6 +106,10 @@ class FakeServo:
 
     GOAL_POSITION = 0x2A
     TORQUE_SWITCH = 0x28
+    POSITION_CORRECTION = 0x1F
+    STATUS = 0x41
+    #: Model/firmware bytes 0x00-0x04, as read off the real servo.
+    MODEL_BYTES = (0x02, 0x36, 0x00, 0x06, 0x18)
     PRESENT_POSITION = 0x38
     PRESENT_LOAD = 0x3C
     PRESENT_CURRENT = 0x45
@@ -137,6 +144,10 @@ class FakeServo:
         self.moving = 0
         self.temperature = 25
         self.voltage_raw = 120  # -> present_voltage 12.0V (read off 0x3E)
+        # The error byte every reply carries (the servo's fault bits), and
+        # whether the servo answers at all.
+        self.error_byte = 0
+        self.answering = True
         self._apply_init_defaults()
 
     @property
@@ -192,7 +203,7 @@ class FakeServo:
         return self.moving
 
     def _apply_init_defaults(self):
-        # Values chosen so Gripper._init_servo's _set_if_different comparisons all
+        # Values chosen so Gripper._configure_servo's _set_if_different comparisons all
         # match (servo already configured) -> no EEPROM writes, deterministic trace.
         self._set_word(0x18, 50)  # minimum_startup_force raw*0.1 == 5.0
         self._set_word(0x10, 1000)  # max_torque raw*0.1 == 100.0
@@ -200,6 +211,7 @@ class FakeServo:
         self.reg[0x22] = 20  # protection_torque == 20
         self.reg[0x23] = 30  # protection_time raw*10 == 300
         self.reg[0x21] = 0  # drive_mode == 0
+        self.reg[0x00 : 0x00 + len(self.MODEL_BYTES)] = bytes(self.MODEL_BYTES)
         self.reg[0x3E] = self.voltage_raw  # present_voltage
         self.reg[0x3F] = self.temperature & 0xFF  # present_temperature
 
@@ -230,15 +242,48 @@ class FakeServo:
             return bytes([self._moving_now() & 0xFF])[:n]
         return bytes(self.reg[addr : addr + n])
 
+    # -- zero offset ------------------------------------------------------------------
+    # Modelled as: present = encoder - offset. A re-zero (128 to the torque
+    # switch) rewrites the offset so the present position reads 2048, and a
+    # direct write to 0x1F moves the present position by the change. The real
+    # servo's sign convention is not known; nothing in the driver depends on it
+    # (a calibration that has to undo itself writes the old bytes back).
+    @property
+    def zero_offset(self):
+        lo, hi = self.reg[0x1F], self.reg[0x20]
+        magnitude = lo | (hi & 0x7) << 8
+        return -magnitude if hi & 0x8 else magnitude
+
+    def _store_offset(self, value):
+        value = ((value + 2048) % 4096) - 2048
+        magnitude = min(abs(value), 2047)
+        self.reg[0x1F] = magnitude & 0xFF
+        self.reg[0x20] = (magnitude >> 8) & 0x7 | (0x8 if value < 0 else 0)
+
+    def _shift_reference(self, shift):
+        """Every reading moves by ``shift``: the position, the goal, and the
+        obstruction -- which is a physical place, so it reads differently in
+        the new reference just as the fingers do."""
+        self.present_position_value += shift
+        self._goal_value = self.present_position_value
+        if self.obstruction_ticks is not None:
+            self.obstruction_ticks += shift
+
     def write(self, addr, data):
         if (
             addr == self.TORQUE_SWITCH
             and len(data) == 1
             and data[0] == self.RESET_MIDPOINT
         ):
-            # Overloaded: writing 128 resets the current position to 2048.
-            self.present_position_value = 2048
-            self._goal_value = 2048
+            # Overloaded: writing 128 resets the current position to 2048,
+            # by rewriting the zero offset.
+            self._store_offset(self.zero_offset + self.present_position_value - 2048)
+            self._shift_reference(2048 - self.present_position_value)
+            return
+        if addr == self.POSITION_CORRECTION and len(data) >= 2:
+            old = self.zero_offset
+            self.reg[addr : addr + 2] = bytes(data[:2])
+            self._shift_reference(old - self.zero_offset)
             return
         self.reg[addr : addr + len(data)] = bytes(data)
         if addr == self.GOAL_POSITION and len(data) >= 2:
@@ -309,6 +354,8 @@ class FakeSerial:
         instruction = packet[4 : 4 + (length - 1)]
         instr = instruction[0]
         servo = self.servo(servo_id)
+        if not servo.answering:
+            return b""
         if instr == 0x02:  # read
             addr, n = instruction[1], instruction[2]
             payload = servo.read(addr, n)
@@ -318,7 +365,7 @@ class FakeSerial:
             payload = b""
         else:
             return b""
-        body = [servo_id, len(payload) + 2, 0] + list(payload)
+        body = [servo_id, len(payload) + 2, servo.error_byte] + list(payload)
         return bytes([0xFF, 0xFF] + body + [checksum(body)])
 
 
@@ -458,44 +505,59 @@ def loopback_bus(fast_clock=True):
             _gripper.time = original_time
 
 
+def valid_record_for(servo, closed_stop_ticks=4146):
+    """A valid calibration record matching ``servo`` (a ``FakeServo``) as it is now.
+
+    4146 is where a mock calibration with the default 50-tick retreat puts the
+    closed stop.
+    """
+    from ar_gripper.calibration import CalibrationRecord, now_iso
+
+    return CalibrationRecord(
+        valid=True,
+        closed_stop_ticks=closed_stop_ticks,
+        zero_offset=servo.zero_offset,
+        model=list(servo.reg[0x00:0x05]),
+        time=now_iso(),
+        note="seeded (mock)",
+    )
+
+
+def make_ready(gripper, servo):
+    """Seed ``gripper`` (a ``Gripper``) with a record matching ``servo`` (its
+    ``FakeServo``) and run its start checks, which must then pass.
+
+    The way a test gets a READY gripper: through the same start checks a real
+    one passes, not by setting a flag.
+    """
+    gripper.store.save(valid_record_for(servo))
+    report = gripper.start_checks()
+    if not report.ready:
+        raise AssertionError(f"mock gripper not ready:\n{report}")
+    return report
+
+
 @contextmanager
 def mock_gripper(
     servo_id=0,
     name="primary",
     present_position=150,
-    saved_position=150,
+    calibrated=True,
     load_sequence=None,
-    servo_position_path=None,
+    calibration_path=None,
     fast_clock=True,
 ):
     """Context manager yielding ``(ARGripperStandalone, FakeSerial)`` on a mock bus.
 
-    The default reuses a saved calibration matching the servo's position (no
-    physical homing), so the gripper comes up calibrated and ready for
-    ``open()`` / ``close()`` / ``set_goal()``. To exercise a fresh homing run,
-    pass ``saved_position=None`` and a ``load_sequence`` the homing loop can find
-    contact in (e.g. ``[5, 15, 15, 0]``). If ``servo_position_path`` is None a
-    temporary file is used and cleaned up.
+    The default seeds a valid calibration record matching the fake servo, so the
+    gripper passes its start checks and is ready for ``open()`` / ``close()`` /
+    ``set_goal()``. ``calibrated=False`` starts with no record (locked "not
+    calibrated"); pass a ``load_sequence`` the homing loop can find contact in
+    (e.g. ``[5, 15, 15, 0]``) and call ``calibrate(jaws_empty=True)``.
+    ``calibration_path`` None keeps the record in memory.
     """
-    import json
-    import os
-    import tempfile
-
     from ar_gripper.feetech import USB2FeetechDevice
     from ar_gripper.standalone import ARGripperStandalone
-
-    tmp_path = None
-    if servo_position_path is None:
-        fd, servo_position_path = tempfile.mkstemp(
-            prefix="ar_gripper_mock_", suffix=".json"
-        )
-        os.close(fd)
-        tmp_path = servo_position_path
-        if saved_position is None:
-            os.remove(servo_position_path)  # absent file -> forces a rehome
-    if saved_position is not None:
-        with open(servo_position_path, "w") as f:
-            json.dump({"position": saved_position}, f)
 
     with loopback_bus(fast_clock=fast_clock) as bus:
         device = USB2FeetechDevice("loopback://")
@@ -507,10 +569,10 @@ def mock_gripper(
             servo_id=servo_id,
             name=name,
             device=device,
-            servo_position_path=servo_position_path,
+            calibration_path=calibration_path,
+            start_checks=False,
         )
-        try:
-            yield gripper, bus[-1]
-        finally:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                os.remove(tmp_path)
+        if calibrated:
+            gripper.gripper.store.save(valid_record_for(servo))
+        gripper.run_start_checks()
+        yield gripper, bus[-1]

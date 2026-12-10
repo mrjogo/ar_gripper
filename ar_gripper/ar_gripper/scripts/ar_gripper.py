@@ -1,7 +1,6 @@
 #!/usr/bin/env python
 import json
 import logging
-import os
 import sys
 from threading import Lock, Thread
 from time import monotonic, sleep
@@ -21,40 +20,49 @@ from rclpy.qos import (
     QoSReliabilityPolicy,
 )
 from sensor_msgs.msg import JointState
-from std_srvs.srv import Empty, SetBool, Trigger
+from std_srvs.srv import SetBool, Trigger
 
 from ar_gripper import tracing
+from ar_gripper.calibration import LockReason
 from ar_gripper.feetech import USB2FeetechDevice
-from ar_gripper.gripper import CalibrationError
 from ar_gripper.helpers import ConnectPythonLoggingToROS
 from ar_gripper.standalone import ARGripperStandalone
 from ar_gripper_interfaces.msg import GripperState
-from ar_gripper_interfaces.srv import SetHoldingTorque
-
-#: Why a grasp or a calibration was turned down, and the one thing that undoes
-#: it. Said the same way by the action and by the calibrate service, because an
-#: operator who hits one will hit the other.
-FINGER_SERVICE_REFUSAL = (
-    "finger-service mode: restart without finger_service to grasp/calibrate"
+from ar_gripper_interfaces.srv import (
+    Acknowledge,
+    Calibrate,
+    MaintenanceMove,
+    SetHoldingTorque,
 )
+
+#: Prefix of every log line that refuses a regular-channel goal because the
+#: gripper is locked. The GripperCommand action has no field for a reason, so
+#: the log and ~/gripper_state are where a caller finds out why.
+LOCKED_REFUSAL = "Rejecting goal, gripper is locked"
 
 
 class ARGripper:
     """ROS action/service/diagnostics shim over ARGripperStandalone.
 
-    All gripper logic (serial device, grasp state machine, unit maps, calibration
-    persistence) lives in ARGripperStandalone; this class only bridges it to the
-    GripperCommand action, the calibrate / set_holding_torque services, and the
-    node's JointState / diagnostics timers. Behaviour is unchanged vs the
-    pre-shim node: the unit maps and persistence format are shared, not
-    duplicated.
+    All gripper logic (serial device, grasp state machine, unit maps, the
+    calibration record and start checks) lives in ARGripperStandalone and
+    below; this class only bridges it to ROS.
 
-    ``finger_service`` swaps that surface for the one the gripper needs while
-    it is in pieces: startup calibration does not run, the action and the
-    calibrate service are refused, and the two finger_service_* services are
-    advertised in their place. Those drive ``self.gripper`` directly, as the
-    action already does -- they are motions rather than positions, so there is
-    nothing in ARGripperStandalone's vocabulary to express them with.
+    Two channels, as the driver's calibration design has it:
+
+    * The REGULAR channel is what programs and the motion planner use: the
+      ``gripper_cmd`` action (position and effort; effort 0 releases) and
+      ``set_holding_torque``. While the gripper is locked every goal is
+      rejected, and ``~/gripper_state`` carries ``locked`` and the reason.
+    * The MAINTENANCE channel is a set of services, always advertised and never
+      used by normal programs, with full control whatever the lock:
+      ``acknowledge``, ``calibrate``, ``nullify_calibration``,
+      ``maintenance_move``, ``maintenance_release``, ``finger_service_open``
+      and ``finger_service_close``. Every one that moves or frees the fingers
+      nullifies the calibration. ``describe`` reports, read-only, what the
+      last start checks found and what the gripper is now.
+
+    Nothing moves at startup. The start checks only read.
     """
 
     def __init__(
@@ -62,79 +70,82 @@ class ARGripper:
         device,
         gripper_name,
         servo_id,
-        servo_position_path,
+        calibration_path,
         node,
-        finger_service=False,
+        homing="close",
+        calibrate_model_at_start=False,
     ):
+        """
+        :param calibrate_model_at_start: for the hardware-free backends only.
+            Their record is kept in memory, so every start finds "not
+            calibrated"; with this set the node calibrates the MODEL right after
+            the start checks, on the statement that its jaws are empty -- which
+            for a model they are. Never set for real hardware.
+        """
         self._node = node
-        self._finger_service = finger_service
-        # Build the standalone WITHOUT calibrating yet, so the action/service
-        # endpoints are advertised before the (potentially blocking) startup
-        # calibration runs -- matching the pre-shim node's ordering.
+        self._name = gripper_name
+        # Built WITHOUT running the start checks yet, so every endpoint is
+        # advertised before the first bus read -- a gripper that turns out to
+        # be locked can be asked why, and acknowledged, straight away.
         self._standalone = ARGripperStandalone(
             servo_id=servo_id,
             name=gripper_name,
             device=device,
-            servo_position_path=servo_position_path,
-            calibrate_on_init=False,
+            calibration_path=calibration_path,
+            start_checks=False,
+            homing=homing,
         )
         # The underlying Gripper is driven directly by the action/diagnostics code.
         self.gripper = self._standalone.gripper
         self._holding_torque = self.gripper.HOLDING_TORQUE
 
-        self._calibrate_srv = self._node.create_service(
-            Empty, f"~/{gripper_name}/calibrate", self._handle_calibrate_srv
-        )
         self._set_holding_torque = self._node.create_service(
             SetHoldingTorque,
             f"~/{gripper_name}/set_holding_torque",
             self._handle_set_holding_torque,
         )
 
-        self._finger_service_open_srv = None
-        self._finger_service_close_srv = None
-        if finger_service:
-            # Advertised ONLY in this mode. The open drive moves the fingers
-            # past the calibrated stop and leaves the gripper uncalibrated,
-            # which is exactly right while it is being serviced and is a way
-            # to break a working gripper the rest of the time; close instead
-            # just frees the pinion. A mode that has to be asked for is also
-            # the only thing that makes "nothing moved" true at startup, and
-            # that is the property the operator is relying on.
-            #
-            # Their own callback group, for the same reason the action server
-            # has one: stopping the open drive can block its callback for up
-            # to _FINGER_SERVICE_JOIN_S joining the drive thread, and in the
-            # node's default MutuallyExclusiveCallbackGroup that would hold
-            # off the status, diagnostics and overload timers that share it --
-            # the moment an operator is most likely to be watching
-            # /joint_states to see what the fingers are doing. One group for
-            # BOTH services rather than one each, so the two opposite requests
-            # cannot be issued at the same time.
-            self._finger_service_callback_group = MutuallyExclusiveCallbackGroup()
-            self._finger_service_open_srv = self._node.create_service(
-                SetBool,
-                f"~/{gripper_name}/finger_service_open",
-                self._handle_finger_service_open,
-                callback_group=self._finger_service_callback_group,
+        # The maintenance services share one callback group of their own: a
+        # calibration holds its callback for seconds and stopping the open
+        # drive can block for up to _FINGER_SERVICE_JOIN_S, and in the node's
+        # default group either would hold off the status and diagnostics
+        # timers -- exactly when someone is watching them. One group for all of
+        # them, so two maintenance requests can never run at once.
+        self._maintenance_group = MutuallyExclusiveCallbackGroup()
+        maintenance = [
+            (Calibrate, "calibrate", self._handle_calibrate),
+            (Acknowledge, "acknowledge", self._handle_acknowledge),
+            (Trigger, "nullify_calibration", self._handle_nullify),
+            (MaintenanceMove, "maintenance_move", self._handle_maintenance_move),
+            (Trigger, "maintenance_release", self._handle_maintenance_release),
+            (SetBool, "finger_service_open", self._handle_finger_service_open),
+            (Trigger, "finger_service_close", self._handle_finger_service_close),
+        ]
+        self._maintenance_srvs = [
+            self._node.create_service(
+                srv_type,
+                f"~/{gripper_name}/{name}",
+                handler,
+                callback_group=self._maintenance_group,
             )
-            self._finger_service_close_srv = self._node.create_service(
-                Trigger,
-                f"~/{gripper_name}/finger_service_close",
-                self._handle_finger_service_close,
-                callback_group=self._finger_service_callback_group,
-            )
+            for srv_type, name, handler in maintenance
+        ]
+        # Reads only cached state, so it can live in the default group and
+        # answer even while a calibration is running.
+        self._describe_srv = self._node.create_service(
+            Trigger, f"~/{gripper_name}/describe", self._handle_describe
+        )
 
         self._goal_lock = Lock()
         self._commanding_lock = Lock()
         self._goal_handle = None
         # A grasp occupies its execute callback for as long as the move takes,
         # up to Gripper._goto_position's whole timeout. In the node's default
-        # MutuallyExclusiveCallbackGroup that would also hold off the status,
-        # diagnostics and overload timers that share it, so joint_states and
-        # diagnostics would go silent for the duration of every grasp --
-        # exactly when a consumer most wants to see them. Its own group lets
-        # the action run concurrently with them.
+        # MutuallyExclusiveCallbackGroup that would also hold off the status
+        # and diagnostics timers that share it, so joint_states and diagnostics
+        # would go silent for the duration of every grasp -- exactly when a
+        # consumer most wants to see them. Its own group lets the action run
+        # concurrently with them.
         self._action_callback_group = MutuallyExclusiveCallbackGroup()
         self._action_server = ActionServer(
             self._node,
@@ -147,58 +158,34 @@ class ARGripper:
             callback_group=self._action_callback_group,
         )
 
-        # Real homing, on every backend. Nothing here is allowed to shortcut it
-        # for the simulator: _calibrate() is also what establishes the position
-        # limits, the position correction and the calibration torque limit that
-        # the rest of the driver reads, so a backend that marked itself
-        # calibrated instead would have to hand-set all four -- a second
-        # implementation of the driver's own state setup, free to drift away
-        # from the real one. What the simulator needed to make this possible
-        # was a way to feel a hard stop that reports no force; see
-        # isaac_servo.StallDetector.
-        if finger_service:
-            # NOTHING MOVES. Not the rehome, not the saved-position check that
-            # would otherwise decide whether to rehome -- that check reads the
-            # encoder, but the encoder is what the jam invalidated, so its
-            # verdict is meaningless either way. The operator is standing at
-            # the gripper with a finger jammed in the carriage, and a startup
-            # that drives into that is the failure this mode exists to avoid.
-            self._node.get_logger().warn(
-                f"Gripper '{gripper_name}' is in FINGER-SERVICE mode: no startup "
-                "calibration, nothing has moved, and grasping and calibration are "
-                f"refused. Use ~/{gripper_name}/finger_service_open to drive the "
-                "fingers out past the open stop, push new ones in by hand with the "
-                f"pinion free (call ~/{gripper_name}/finger_service_close if torque "
-                "is still on), then restart WITHOUT finger_service:=true to "
-                "recalibrate."
-            )
+        report = self._standalone.run_start_checks()
+        log = self._node.get_logger()
+        if report.ready:
+            log.info(f"Gripper '{gripper_name}' passed its start checks: ready")
         else:
-            try:
-                self._standalone.run_startup_calibration()
-            except CalibrationError:
-                sys.exit("Gripper calibration failed")
-
-    def _handle_calibrate_srv(self, _request, response):
-        if self._finger_service:
-            # std_srvs/Empty has nowhere to put a reason, so the log is the
-            # only channel there is. Nothing moves.
-            self._node.get_logger().warn(
-                f"Calibrate service refused -- {FINGER_SERVICE_REFUSAL}"
+            log.warn(
+                f"Gripper '{gripper_name}' is LOCKED: {report.lock}. Nothing has "
+                f"moved. See ~/{gripper_name}/describe for every check."
             )
-            return response
-        self._node.get_logger().info("Calibrate service: request received")
-        # Homing re-references position and moves the fingers itself, so
-        # whatever was commanded before it describes nothing still true.
-        self._standalone.goal_position_m = None
-        if self.gripper.calibrate():
-            self._node.get_logger().info(
-                "Calibrate service: request successfully completed"
+        if (
+            calibrate_model_at_start
+            and report.lock is not None
+            and report.lock.reason is LockReason.NOT_CALIBRATED
+        ):
+            # Real homing, on the model: calibrate() is also what sets the
+            # position limits and the zero offset the rest of the driver reads,
+            # so a backend that marked itself calibrated instead would need a
+            # second implementation of that setup, free to drift from the real
+            # one. What the simulator needed to make this possible was a way to
+            # feel a hard stop that reports no force; see
+            # isaac_servo.StallDetector.
+            result = self._standalone.calibrate(jaws_empty=True)
+            (log.info if result else log.error)(
+                f"Gripper '{gripper_name}' (hardware-free backend) calibrated its "
+                f"model at start: {result.message}"
             )
-            self._standalone.save_position()
-        else:
-            self._node.get_logger().info("Calibrate service: calibration failed")
-        return response
 
+    # -- regular channel helpers -----------------------------------------------------
     def _handle_set_holding_torque(self, request, response):
         if request.torque < 0 or request.torque >= self.gripper.OVERLOAD_TORQUE:
             response.success = False
@@ -214,44 +201,127 @@ class ARGripper:
         response.success = True
         return response
 
+    # -- maintenance channel ---------------------------------------------------------
+    def _reply(self, response, success, message):
+        response.success = bool(success)
+        response.message = message
+        (self._node.get_logger().info if success else self._node.get_logger().warn)(
+            f"{self._name}: {message}"
+        )
+        self._node.publish_status()
+        return response
+
+    def _handle_calibrate(self, request, response):
+        if self._goal_active():
+            return self._reply(
+                response, False, "calibrate refused, nothing moved: a gripper goal "
+                "is executing; wait for it or cancel it"
+            )
+        result = self._standalone.calibrate(jaws_empty=request.jaws_empty)
+        response.steps = list(result.steps)
+        return self._reply(response, result.success, result.message)
+
+    def _handle_acknowledge(self, request, response):
+        accepted, message = self._standalone.acknowledge(request.reason)
+        return self._reply(response, accepted, message)
+
+    def _handle_nullify(self, _request, response):
+        self._standalone.nullify_calibration()
+        return self._reply(
+            response, True, f"calibration nullified; now {self._describe_lock()}"
+        )
+
+    def _handle_maintenance_move(self, request, response):
+        try:
+            outcome = self._standalone.maintenance_move(
+                request.goal_ticks, request.torque, wait_s=request.wait_s
+            )
+        except ValueError as exc:
+            return self._reply(response, False, f"refused: {exc}")
+        response.position_ticks = int(outcome["position_ticks"])
+        response.load = float(outcome["load"])
+        stopped = outcome["stopped"]
+        return self._reply(
+            response,
+            True,
+            f"goal {request.goal_ticks} at {request.torque:g}% written; position "
+            f"{outcome['position_ticks']}, load {outcome['load']:+.1f}%"
+            + ("" if stopped is None else f", {'stopped' if stopped else 'still moving'}")
+            + "; calibration nullified",
+        )
+
+    def _handle_maintenance_release(self, _request, response):
+        self._standalone.maintenance_release()
+        return self._reply(response, True, "torque off; calibration nullified")
+
+    def _handle_describe(self, _request, response):
+        gripper = self.gripper
+        lines = [f"gripper {self._name}: {self._describe_lock()}"]
+        record = gripper.record
+        lines.append(
+            "record: none"
+            if record is None
+            else f"record: {'valid' if record.valid else 'NOT valid'} ({record.note}, "
+            f"{record.time}), closed stop {record.closed_stop_ticks}, zero offset "
+            f"{record.zero_offset}"
+        )
+        report = gripper.last_report
+        if report is not None:
+            lines.append("last start checks:")
+            lines.extend("  " + line for line in report.lines())
+        response.success = True
+        response.message = "\n".join(lines)
+        return response
+
+    def _describe_lock(self):
+        lock = self.gripper.lock
+        return "READY" if lock is None else f"LOCKED: {lock}"
+
     def _handle_finger_service_open(self, request, response):
         """``true`` drives the fingers open past the stop; ``false`` stops, slack.
 
         Held open-ended rather than given a distance, because how far the
         carriage has to travel to let a finger out is a property of the jam,
         not of the gripper. The driver's own ``FINGER_SERVICE_MAX_S`` is the
-        backstop for a ``false`` that never arrives.
+        backstop for a ``false`` that never arrives. Nullifies the calibration.
         """
         gripper = self.gripper
         if request.data:
-            if not gripper.finger_service_open():
-                response.success = False
-                response.message = (
-                    "finger-service open drive is already running; send data: "
-                    "false to stop it"
+            if self._goal_active():
+                return self._reply(
+                    response, False, "a gripper goal is executing; cancel it first"
                 )
-                self._node.get_logger().warn(response.message)
-                return response
-            response.success = True
-            response.message = (
+            if not gripper.finger_service_open():
+                return self._reply(
+                    response,
+                    False,
+                    "finger-service open drive is already running; send data: "
+                    "false to stop it",
+                )
+            self._standalone.goal_position_m = None
+            return self._reply(
+                response,
+                True,
                 f"driving open at {gripper.FINGER_SERVICE_TORQUE:g}% torque for up "
                 f"to {gripper.FINGER_SERVICE_MAX_S:g} s -- pull the fingers out, "
-                "then call this service again with data: false"
+                "then call this service again with data: false; calibration "
+                "nullified",
             )
-        else:
-            position = gripper.finger_service_open_stop()
-            # Success reports the state of the FINGERS, which is what the
-            # operator is asking about; a position that could not be read back
-            # does not make them any less slack.
-            response.success = True
-            response.message = "open drive stopped, torque off; " + (
+        position = gripper.finger_service_open_stop()
+        # Success reports the state of the FINGERS, which is what the operator
+        # is asking about; a position that could not be read back does not
+        # make them any less slack.
+        return self._reply(
+            response,
+            True,
+            "open drive stopped, torque off; "
+            + (
                 "the servo position could not be read back (see the log)"
                 if position is None
                 else f"servo position {position} (re-referenced during the "
                 "drive, so this is a raw count and not a calibrated position)"
-            )
-        self._node.get_logger().info(response.message)
-        return response
+            ),
+        )
 
     def _handle_finger_service_close(self, _request, response):
         """Free the pinion (torque off) so both fingers can be pushed in by hand."""
@@ -259,26 +329,29 @@ class ARGripper:
         if gripper.finger_service_open_active:
             # The two are opposite requests. Refused rather than queued behind
             # the open drive, which has no end the operator has asked for yet.
-            response.success = False
-            response.message = (
+            return self._reply(
+                response,
+                False,
                 "finger-service open drive is still running; send data: false to "
-                "finger_service_open first"
+                "finger_service_open first",
             )
-            self._node.get_logger().warn(response.message)
-            return response
         position = gripper.finger_service_close()
-        response.success = True
-        response.message = (
-            "torque off; push the fingers in by hand, then restart without "
-            "finger_service to recalibrate"
+        self._standalone.goal_position_m = None
+        return self._reply(
+            response,
+            True,
+            "torque off; push the fingers in by hand, then calibrate (with "
+            "jaws_empty: the old record no longer describes these fingers)"
+            + (
+                " (the servo position could not be read back; see the log)"
+                if position is None
+                else f" (servo position {position})"
+            ),
         )
-        response.message += (
-            " (the servo position could not be read back; see the log)"
-            if position is None
-            else f" (servo position {position})"
-        )
-        self._node.get_logger().info(response.message)
-        return response
+
+    def _goal_active(self):
+        handle = self._goal_handle
+        return handle is not None and handle.is_active
 
     def shutdown(self):
         """Stop anything this gripper is still doing on a thread of its own.
@@ -287,20 +360,14 @@ class ARGripper:
         outlives the call that started it, and Ctrl-C kills its daemon thread
         without the servo ever hearing about it -- leaving the motor pushing,
         at the one moment when a person's hands are most likely to be in the
-        fingers. Close has no thread of its own to stop; it cuts torque and
-        returns within its own service call.
+        fingers. Stopping it cuts torque.
 
-        Deliberately NOT a blanket release. Outside finger-service mode the
-        fingers may be holding something at shutdown, and cutting torque there
-        would drop it.
-
-        Inside the mode, though, the release is unconditional and does not
-        depend on the stop above it having got as far as its own: that stop
-        can itself fail on the bus, and releasing again afterward costs
-        nothing when the pinion is already free. Nothing here may raise --
-        this runs from ``destroy_node``, which has to finish.
+        Deliberately NOT a blanket release otherwise: the fingers may be
+        holding something at shutdown, and cutting torque would drop it.
+        Nothing here may raise -- this runs from ``destroy_node``, which has to
+        finish.
         """
-        if not self._finger_service:
+        if not self.gripper.finger_service_open_active:
             return
         try:
             self.gripper.finger_service_open_stop()
@@ -342,12 +409,13 @@ class ARGripper:
         goal_handle.execute()
 
     def _goal_callback(self, _goal_request):
-        if self._finger_service:
+        lock = self.gripper.lock
+        if lock is not None:
             # Rejected at the gate rather than aborted in execute: the goal
             # never becomes active, so nothing downstream waits on a result
-            # that was never going to come, and nothing commands the servo
-            # while an operator's hands are in the fingers.
-            self._node.get_logger().warn(f"Rejecting goal -- {FINGER_SERVICE_REFUSAL}")
+            # that was never going to come. Every goal, release included: a
+            # locked gripper is one whose state something may be wrong about.
+            self._node.get_logger().warn(f"{LOCKED_REFUSAL}: {lock}")
             return GoalResponse.REJECT
         self._node.get_logger().info("Received goal request")
         return GoalResponse.ACCEPT
@@ -382,6 +450,18 @@ class ARGripper:
             if goal_handle.is_cancel_requested:
                 goal_handle.canceled()
                 self._node.get_logger().info("Goal canceled")
+                return GripperCommand.Result()
+
+            # Locked between acceptance and execution (a fault, a maintenance
+            # call): aborted, never executed.
+            lock = self.gripper.lock
+            if lock is not None:
+                self._node.get_logger().warn(f"Aborting goal, gripper is locked: {lock}")
+                with self._goal_lock:
+                    if goal_handle.is_active:
+                        goal_handle.abort()
+                    if self._goal_handle is goal_handle:
+                        self._goal_handle = None
                 return GripperCommand.Result()
 
             if goal_handle.request.command.max_effort == ARGripperStandalone.MIN_EFFORT:
@@ -455,8 +535,6 @@ class ARGripper:
             goal_handle.succeed()
             self._goal_handle = None
 
-            # Persist new encoder position
-            self._standalone.save_position()
             # Say so at once, rather than up to a tick later. The fingers have just
             # stopped, and that is the moment a consumer deciding what is in them has to
             # act on: whatever moves next is waiting on that decision, and every
@@ -469,7 +547,6 @@ class ARGripper:
 class ARGripperNode(Node):
     DIAG_UPDATE_INTERVAL_S = 1.0
     STATUS_UPDATE_INTERVAL_S = 0.2
-    SERVO_OVERLOAD_CHECK_INTERVAL_S = 0.05
 
     def __init__(self, **node_kwargs):
         # node_kwargs is forwarded straight to rclpy's Node so a caller can
@@ -558,17 +635,29 @@ class ARGripperNode(Node):
             ),
         ).value
 
-        servo_position_path = self.declare_parameter(
-            "servo_position_path",
-            ARGripperStandalone.DEFAULT_SERVO_POSITION_PATH,
+        calibration_path = self.declare_parameter(
+            "calibration_path",
+            ARGripperStandalone.DEFAULT_CALIBRATION_PATH,
             ParameterDescriptor(
                 description=(
-                    "The JSON file to store the previous servo position in for "
-                    "checking calibration at startup"
+                    "The calibration record file; {name} is replaced by the "
+                    "gripper's name. Written only by a successful calibrate or a "
+                    "nullify, and read by the start checks."
                 ),
                 read_only=True,
             ),
-        )
+        ).value
+        homing = self.declare_parameter(
+            "homing",
+            "close",
+            ParameterDescriptor(
+                description=(
+                    "Which hard stop a calibration homes against. 'close' (the "
+                    "fingers meeting) is the only one implemented."
+                ),
+                read_only=True,
+            ),
+        ).value
 
         mock = self.declare_parameter(
             "mock",
@@ -597,35 +686,14 @@ class ARGripperNode(Node):
                 read_only=True,
             ),
         ).value
-        finger_service = self.declare_parameter(
-            "finger_service",
-            False,
-            ParameterDescriptor(
-                description=(
-                    "Bring the driver up for removing and refitting the fingers. "
-                    "NOTHING MOVES at startup: no calibration, no saved-position "
-                    "check, and the saved position is never written. Grasping and "
-                    "calibration are refused; two services are advertised instead "
-                    "-- finger_service_open drives the fingers open past the "
-                    "calibrated stop so they can be pulled out of the carriage; "
-                    "new ones go in by hand with the pinion free, and "
-                    "finger_service_close is there only to cut torque if it is "
-                    "still on. Restart without it afterwards and the normal "
-                    "startup calibration rehomes the gripper."
-                ),
-                read_only=True,
-            ),
-        ).value
         if mock and isaac:
             # sys.exit(message) prints the message and exits cleanly, no
-            # traceback -- matching the "Gripper calibration failed" startup
-            # failure below, and what a misconfigured launch argument should
-            # look like in the log instead of a raised exception's stack.
+            # traceback -- what a misconfigured launch argument should look
+            # like in the log instead of a raised exception's stack.
             sys.exit(
                 "mock:=true and isaac:=true are mutually exclusive backends; pick one."
             )
 
-        self.all_servos = []
         self._grippers = []
 
         self._mock_bus = None
@@ -772,10 +840,8 @@ class ARGripperNode(Node):
                         f"'{gripper_name}' has {len(servo_ids)}"
                     )
                 if mock:
-                    # Seed the fake servo so the real startup homing
-                    # (Gripper.calibrate) finds contact then retreats, and skip
-                    # position persistence (path None) so every mock run rehomes
-                    # deterministically instead of trusting a saved real position.
+                    # Seed the fake servo so the real homing the model gets at
+                    # start (Gripper.calibrate) finds contact then retreats.
                     from ar_gripper.mock import HOMING_LOAD_SEQUENCE
 
                     self._mock_bus[-1].servo(servo_ids[0]).load_sequence = list(
@@ -806,31 +872,23 @@ class ARGripperNode(Node):
                     )
                     self._isaac_bus[-1].servos[servo_ids[0]] = IsaacServo(joint_bus)
                     self._wait_for_simulator(joint_bus)
-                # Persistence off for the two hardware-free backends (their
-                # positions describe a model rather than a gripper), and off
-                # for finger service, whose whole job is to move the fingers
-                # somewhere the saved position must not follow. The next
-                # startup has to FAIL verify_calibrated and rehome; a file
-                # written during service is precisely what would talk it out
-                # of that, leaving a gripper that believes a stroke it no
-                # longer has.
-                saved_position_path = (
-                    None
-                    if (mock or isaac or finger_service)
-                    else os.path.expanduser(servo_position_path.value)
-                )
+                # The hardware-free backends keep their record in memory: their
+                # positions describe a model rather than a gripper, and a file
+                # they wrote could later vouch for real hardware. So each of
+                # their starts finds "not calibrated", and calibrates the model.
+                hardware_free = mock or isaac
                 gripper = ARGripper(
                     device,
                     gripper_name,
                     servo_ids[0],
-                    saved_position_path,
+                    None if hardware_free else calibration_path,
                     self,
-                    finger_service=finger_service,
+                    homing=homing,
+                    calibrate_model_at_start=hardware_free,
                 )
-                self.all_servos.append(gripper.gripper.servo)
                 self._grippers.append(gripper)
         except BaseException:
-            # BaseException, because a calibration failure leaves here as the
+            # BaseException, because a missing simulator leaves here as the
             # SystemExit that sys.exit() raises. On any failed construction the
             # simulator executor is already spinning its node on a daemon
             # thread; leaving that running while the interpreter finalizes
@@ -897,9 +955,6 @@ class ARGripperNode(Node):
 
         self.create_timer(self.DIAG_UPDATE_INTERVAL_S, self._send_diagnostics)
         self.create_timer(self.STATUS_UPDATE_INTERVAL_S, self.publish_status)
-        self.create_timer(
-            self.SERVO_OVERLOAD_CHECK_INTERVAL_S, self._check_servo_overload
-        )
 
     # How long startup waits for the simulator, in REAL seconds: this is the
     # one wait that cannot be measured in simulated time, because what it is
@@ -1098,6 +1153,9 @@ class ARGripperNode(Node):
                 gripper_state.object_detection_status = grasp.object_detection_status
                 gripper_state.moving = state["moving"]
                 gripper_state.calibrated = state["calibrated"]
+                gripper_state.locked = state["locked"]
+                gripper_state.lock_reason = state["lock_reason"]
+                gripper_state.lock_detail = state["lock_detail"]
                 self._gripper_state_pub.publish(gripper_state)
 
             self._joint_state_pub.publish(state_msg)
@@ -1105,16 +1163,6 @@ class ARGripperNode(Node):
             self.get_logger().error(
                 f"Exception while publishing status {e}", throttle_duration_sec=5.0
             )
-
-    def _check_servo_overload(self):
-        for servo in self.all_servos:
-            try:
-                servo.check_overload_and_recover()
-            except Exception as e:
-                self.get_logger().error(
-                    f"Exception while checking overload: {e}", throttle_duration_sec=5.0
-                )
-                servo.flush_all()
 
 
 def main():

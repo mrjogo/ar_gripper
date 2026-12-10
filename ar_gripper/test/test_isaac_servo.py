@@ -101,6 +101,7 @@ def make_isaac_servo(fake_serials):
     """
     from ar_gripper.feetech import USB2FeetechDevice
     from ar_gripper.gripper import Gripper
+    from ar_gripper.mock import valid_record_for
 
     def _make(samples, stalled=False):
         device = USB2FeetechDevice("/dev/fake")
@@ -109,7 +110,10 @@ def make_isaac_servo(fake_serials):
         isaac_servo = IsaacServo(bus)
         fake.servos[SID] = isaac_servo
         gripper = Gripper(device, "primary", SID)
-        gripper._calibrated = True
+        # Ready without the start checks' bus reads, which would consume the
+        # scripted samples this fixture's tests count on.
+        gripper._record = valid_record_for(isaac_servo)
+        gripper._lock = None
         return gripper, bus, isaac_servo
 
     return _make
@@ -340,7 +344,7 @@ def test_isaac_backed_calibration_converges(fake_serials, fast_clock, start_offs
     )
     gripper = Gripper(device, "primary", SID)
 
-    assert gripper.calibrate() is True
+    assert gripper.calibrate(jaws_empty=True).success is True
     assert gripper.calibrated is True
 
 

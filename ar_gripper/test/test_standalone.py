@@ -3,11 +3,11 @@
 Covers prompt test levels:
 * 1 unit maps      -> exact equality vs golden captured from the ROS node
 * 2 wire traces    -> byte-identical to the golden Gripper operations
-* 3 persistence    -> json schema + "avoid a rehome when a saved value is valid"
+* 3 calibration record -> start checks, record file, nothing moves at start
 * 5 ROS-free import -> importable with rclpy (and all ROS msgs) blocked
 
 Plus the new clean API (get_position / get_state / set_goal / write_goal_ticks /
-open / close / release / halt / calibrate / is_calibrated).
+open / close / release / halt / calibrate / is_calibrated / lock).
 """
 
 import json
@@ -83,7 +83,7 @@ def test_map_round_trip_inverses():
     [(150, 100.0, 0.05), (4095, 0.0, 0.0), (2122, 50.0, 0.025)],
 )
 def test_get_position_units(make_standalone, ticks, pct, meters):
-    sa, _fake, _path = make_standalone(present_position=ticks, saved_position=ticks)
+    sa, _fake, _path = make_standalone(present_position=ticks)
     assert sa.get_position("ticks") == ticks
     assert sa.get_position("percent") == pct
     assert sa.get_position("m") == meters
@@ -96,7 +96,7 @@ def test_get_position_invalid_unit(make_standalone):
 
 
 def test_get_state_snapshot(make_standalone):
-    sa, fake, _path = make_standalone(present_position=150, saved_position=150)
+    sa, fake, _path = make_standalone(present_position=150)
     fake.servo(SID).load_sequence = [0.0]
     fake.servo(SID).moving = 0
     state = sa.get_state()
@@ -109,6 +109,9 @@ def test_get_state_snapshot(make_standalone):
         "temperature": 25,
         "calibrated": True,
         "moving": False,
+        "locked": False,
+        "lock_reason": "",
+        "lock_detail": "",
     }
 
 
@@ -223,104 +226,106 @@ def test_close_maps_to_full_close(make_standalone):
 # --------------------------------------------------------------------------- #
 # calibrate + is_calibrated
 # --------------------------------------------------------------------------- #
-def test_calibrate_wire_identical_and_persists(make_standalone):
-    sa, fake, path = make_standalone(load_sequence=[5, 15, 15, 0])
-    fake.trace.clear()
-    assert sa.calibrate() is True
-    # calibrate() delegates to Gripper.calibrate() (golden), then persists the new
-    # encoder position (one present_position read via get_servo_position()).
-    assert (
-        _hex(fake.trace) == WIRE["ops"]["calibrate"] + WIRE["reads"]["present_position"]
+def test_calibrate_wire_identical_and_records(make_standalone):
+    sa, fake, path = make_standalone(
+        calibrated=False, load_sequence=[5, 15, 15, 0], start_checks=False
     )
-    assert json.loads(path.read_text()) == {"position": 150}
+    fake.trace.clear()
+    result = sa.calibrate(jaws_empty=True)
+    assert result.success is True
+    # calibrate() is Gripper.calibrate() (golden); the record is a file write,
+    # not a bus transaction.
+    assert _hex(fake.trace) == WIRE["ops"]["calibrate"]
+    record = json.loads(path.read_text())
+    assert record["valid"] is True
+    assert record["closed_stop_ticks"] == 4146
+    assert sa.is_calibrated is True
+    assert sa.lock is None
 
 
-def test_is_calibrated_reflects_gripper(make_standalone):
+def test_is_calibrated_reflects_the_record(make_standalone):
     sa, _fake, _path = make_standalone()
     assert sa.is_calibrated is True
-    sa.gripper._calibrated = False
+    sa.nullify_calibration()
     assert sa.is_calibrated is False
 
 
 # --------------------------------------------------------------------------- #
-# Level 3: persistence round-trip
+# Level 3: the calibration record and the start checks
 # --------------------------------------------------------------------------- #
-def test_default_servo_position_path_is_the_shared_xdg_state_file():
-    """The default path is one shared file under XDG_STATE_HOME (~/.local/state), so every
-    consumer (ROS node + non-ROS processes) reads/writes one calibration and a fresh process
-    does not rehome just because a different process last used the gripper."""
+def test_default_calibration_path_is_one_xdg_state_file_per_gripper():
+    """One record per gripper under XDG_STATE_HOME (~/.local/state), shared by
+    every consumer (ROS node + non-ROS processes)."""
     import inspect
     import os
-
-    from ar_gripper.standalone import ARGripperStandalone
 
     state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser(
         "~/.local/state"
     )
-    assert ARGripperStandalone.DEFAULT_SERVO_POSITION_PATH == os.path.join(
-        state_home, "ar_gripper", "servo_position.json"
+    assert ARGripperStandalone.DEFAULT_CALIBRATION_PATH == os.path.join(
+        state_home, "ar_gripper", "{name}_calibration.json"
     )
     default = (
         inspect.signature(ARGripperStandalone.__init__)
-        .parameters["servo_position_path"]
+        .parameters["calibration_path"]
         .default
     )
-    assert default == ARGripperStandalone.DEFAULT_SERVO_POSITION_PATH
+    assert default == ARGripperStandalone.DEFAULT_CALIBRATION_PATH
 
 
-def test_avoid_rehome_when_saved_valid(make_standalone):
-    """A valid saved position => verify_calibrated passes, no physical rehome."""
-    sa, fake, _path = make_standalone(saved_position=150, present_position=150)
-    assert sa.is_calibrated is True
-    # Construction = handshake + _init_servo + exactly one verify present_position
-    # read; no calibration motion, no re-save.
-    assert _hex(fake.trace) == WIRE["construct"] + WIRE["reads"]["present_position"]
-
-
-def test_rehome_and_persist_when_no_saved_file(make_standalone, tmp_path):
-    missing = tmp_path / "does_not_exist.json"
-    sa, _fake, path = make_standalone(
-        saved_position=None, load_sequence=[5, 15, 15, 0], path=missing
+def test_name_is_substituted_into_the_record_path(make_standalone, tmp_path):
+    sa, _fake, _path = make_standalone(
+        calibrated=False, path=tmp_path / "{name}_cal.json", name="left"
     )
-    assert sa.is_calibrated is True
-    assert json.loads(path.read_text()) == {"position": 150}
+    assert sa.gripper.store.path == str(tmp_path / "left_cal.json")
 
 
-def test_saved_json_schema_is_position_key(make_standalone):
-    sa, _fake, path = make_standalone()
-    sa.save_position()
-    data = json.loads(path.read_text())
-    assert list(data.keys()) == [ARGripperStandalone.SAVED_POSITION_KEY]
-    assert isinstance(data["position"], int)
+def test_valid_record_is_ready_and_construction_only_reads_then_configures(
+    make_standalone,
+):
+    """S2: nothing moves, ready at once. The start checks only READ; the one
+    write afterwards is the RAM goal speed of the configuration (the EEPROM
+    values already match), and never the torque limit."""
+    sa, fake, _path = make_standalone()
+    assert sa.lock is None and sa.is_calibrated is True
+    writes = [p for p in fake.trace if p[4] == 0x03]
+    assert [p[5] for p in writes] == [0x2E]  # drive_speed only
+    assert _hex(fake.trace) == WIRE["construct"]
 
 
-def test_corrupt_json_triggers_rehome(make_standalone, tmp_path):
+def test_no_record_locks_and_moves_nothing(make_standalone):
+    """S1: no record -- locked "not calibrated", nothing written at all."""
+    sa, fake, path = make_standalone(calibrated=False)
+    assert sa.lock.reason.value == "not calibrated"
+    assert sa.is_calibrated is False
+    assert not path.exists()
+    assert not [p for p in fake.trace if p[4] == 0x03]
+
+
+def test_corrupt_record_is_no_record(make_standalone, tmp_path):
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{not valid json")
-    sa, _fake, path = make_standalone(
-        saved_position=None, load_sequence=[5, 15, 15, 0], path=corrupt
-    )
-    assert sa.is_calibrated is True
-    assert json.loads(path.read_text()) == {"position": 150}
+    sa, _fake, _path = make_standalone(calibrated=False, path=corrupt)
+    assert sa.lock.reason.value == "not calibrated"
 
 
-def test_none_path_skips_persistence(fake_serials, fast_clock):
-    """servo_position_path=None: no file I/O, still rehomes on construct."""
+def test_none_path_keeps_the_record_in_memory(fake_serials, fast_clock, tmp_path):
     from ar_gripper.feetech import USB2FeetechDevice
 
     device = USB2FeetechDevice("/dev/fake")
     fake = fake_serials[-1]
     fake.servo(SID).load_sequence = [5, 15, 15, 0]
     sa = ARGripperStandalone(
-        servo_id=SID, name="primary", device=device, servo_position_path=None
+        servo_id=SID, name="primary", device=device, calibration_path=None
     )
-    assert sa.is_calibrated is True
-    # No exception, no file — save_position is a no-op with no path.
-    sa.save_position()
+    assert sa.lock.reason.value == "not calibrated"
+    assert sa.calibrate(jaws_empty=True)
+    assert sa.lock is None
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_calibrate_on_init_false_skips_flow(fake_serials, fast_clock):
-    """Opt-in read-only-ish connect: no persistence read, no physical rehome."""
+def test_start_checks_false_touches_nothing(fake_serials, fast_clock):
+    """Construction alone puts nothing on the bus: not even a probe."""
     from ar_gripper.feetech import USB2FeetechDevice
 
     device = USB2FeetechDevice("/dev/fake")
@@ -329,33 +334,55 @@ def test_calibrate_on_init_false_skips_flow(fake_serials, fast_clock):
         servo_id=SID,
         name="primary",
         device=device,
-        servo_position_path=None,
-        calibrate_on_init=False,
+        calibration_path=None,
+        start_checks=False,
     )
-    assert sa.is_calibrated is False
-    # Only the servo handshake + _init_servo ran; no verify read, no calibration.
-    assert _hex(fake.trace) == WIRE["construct"]
+    assert sa.locked is True
+    assert fake.trace == []
 
 
-# --------------------------------------------------------------------------- #
-# Construction variants + holding torque
-# --------------------------------------------------------------------------- #
 def test_builds_own_device_from_port(fake_serials, fast_clock, tmp_path):
     """device=None opens a USB2FeetechDevice from the port (LeRobot's path)."""
-    path = tmp_path / "p.json"
-    path.write_text(json.dumps({"position": 150}))
     sa = ARGripperStandalone(
-        port="/dev/fake", servo_id=SID, name="primary", servo_position_path=str(path)
+        port="/dev/fake",
+        servo_id=SID,
+        name="primary",
+        calibration_path=str(tmp_path / "c.json"),
     )
-    assert sa.is_calibrated is True
     assert fake_serials[-1].url == "/dev/fake"
+    assert sa.lock.reason.value == "not calibrated"
 
 
-def test_calibration_failure_raises(make_standalone):
-    from ar_gripper.gripper import CalibrationError
+@pytest.mark.parametrize(
+    "command",
+    [
+        lambda sa: sa.open(),
+        lambda sa: sa.close(),
+        lambda sa: sa.release(),
+        lambda sa: sa.halt(),
+        lambda sa: sa.set_goal(0.02),
+        lambda sa: sa.set_goal(0.02, blocking=False),
+        lambda sa: sa.write_goal_ticks(2048),
+    ],
+)
+def test_every_regular_command_refuses_while_locked(make_standalone, command):
+    from ar_gripper.gripper import GripperLocked
 
-    with pytest.raises(CalibrationError):
-        make_standalone(saved_position=None, load_sequence=[0.0])
+    sa, fake, _path = make_standalone(calibrated=False)
+    fake.trace.clear()
+    with pytest.raises(GripperLocked, match="not calibrated"):
+        command(sa)
+    assert fake.trace == []
+
+
+def test_calibration_failure_leaves_it_locked_and_released(make_standalone):
+    sa, fake, path = make_standalone(calibrated=False, load_sequence=[0.0])
+    result = sa.calibrate(jaws_empty=True)
+    assert result.success is False
+    assert "no stop found" in result.message
+    assert sa.lock.reason.value == "not calibrated"
+    assert fake.servo(SID).reg[0x28] == 0  # torque off
+    assert not path.exists()
 
 
 def test_holding_torque_default_and_set(make_standalone):

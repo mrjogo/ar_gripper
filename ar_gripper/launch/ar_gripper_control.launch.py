@@ -1,6 +1,8 @@
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterValue
 
+from ar_gripper.standalone import ARGripperStandalone
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -14,7 +16,7 @@ def launch_setup(context, *args, **kwargs):
     isaac = LaunchConfiguration("isaac")
     isaac_joint_states_topic = LaunchConfiguration("isaac_joint_states_topic")
     isaac_command_topic = LaunchConfiguration("isaac_command_topic")
-    finger_service = LaunchConfiguration("finger_service")
+    calibration_path = LaunchConfiguration("calibration_path")
     bus_trace_path = LaunchConfiguration("bus_trace_path")
     bus_trace_sample_hz = LaunchConfiguration("bus_trace_sample_hz")
 
@@ -34,7 +36,7 @@ def launch_setup(context, *args, **kwargs):
                 "isaac_command_topic": ParameterValue(
                     isaac_command_topic, value_type=str
                 ),
-                "finger_service": ParameterValue(finger_service, value_type=bool),
+                "calibration_path": ParameterValue(calibration_path, value_type=str),
                 "bus_trace_path": ParameterValue(bus_trace_path, value_type=str),
                 "bus_trace_sample_hz": ParameterValue(
                     bus_trace_sample_hz, value_type=float
@@ -111,15 +113,12 @@ def generate_launch_description():
 
     declared_arguments.append(
         DeclareLaunchArgument(
-            "finger_service",
-            default_value="false",
+            "calibration_path",
+            default_value=ARGripperStandalone.DEFAULT_CALIBRATION_PATH,
             description=(
-                "Bring the driver up for removing and refitting the fingers. "
-                "Nothing moves at startup (no calibration, no saved-position "
-                "check, and the saved position is never written) and grasping and "
-                "calibration are refused; the finger_service_open / "
-                "finger_service_close services are advertised instead. Restart "
-                "without it afterwards to recalibrate."
+                "The calibration record file; {name} is replaced by the gripper's "
+                "name. Ignored by the hardware-free backends (mock, isaac), which "
+                "keep their record in memory."
             ),
         )
     )

@@ -2,14 +2,14 @@
 
 ``ARGripperStandalone`` owns everything needed to drive and read the gripper
 without ROS: it builds the serial device + grasp state machine, runs the
-startup calibration/persistence flow, and exposes the unit maps shared with the
-ROS node. A non-ROS process (e.g. a LeRobot imitation-learning pipeline) can
+read-only start checks against the stored calibration record, and exposes the
+unit maps shared with the ROS node. A non-ROS process (e.g. a LeRobot imitation-learning pipeline) can
 import this from a bare venv that has only ``pyserial`` on ``PYTHONPATH`` — see
 the package README's "Non-ROS usage" section.
 
 The ROS node (``scripts/ar_gripper.py``) is a thin shim over this class; the
-unit maps, calibration persistence, and startup flow live here so both consumers
-share one definition. This module has ZERO ROS imports.
+unit maps, the calibration record and the start checks live here (and in
+``gripper`` / ``calibration``) so both consumers share one definition. This module has ZERO ROS imports.
 
 Serial ownership is exclusive: the ROS node and an external process cannot both
 hold ``/dev/ttyUSB0``. Exactly one owner at a time.
@@ -21,8 +21,9 @@ import os
 from collections import namedtuple
 from math import isclose
 
-from ar_gripper.feetech import USB2FeetechDevice
-from ar_gripper.gripper import CalibrationError, Gripper
+from ar_gripper.calibration import CalibrationStore
+from ar_gripper.feetech import ResponseError, USB2FeetechDevice
+from ar_gripper.gripper import Gripper, GripperLocked
 
 logger = logging.getLogger(__name__)
 
@@ -39,17 +40,16 @@ class ARGripperStandalone:
     closed), and meters (0.05 == open, 0.0 == closed).
     """
 
-    SAVED_POSITION_KEY = "position"
-    # Shared calibration file, used by BOTH the ROS node and every non-ROS consumer so a
-    # process doesn't force a rehome just because a different process last used the gripper.
-    # (The ROS node declares the same value as its `servo_position_path` parameter default.)
-    # Lives under XDG_STATE_HOME (~/.local/state) — the standard spot for regenerable state
-    # reused on the next run; NOT ~/.config (that's for user-edited config) or ~/.cache
-    # (a cache cleaner wiping it would force an unexpected rehome).
-    DEFAULT_SERVO_POSITION_PATH = os.path.join(
+    # One record per gripper, under XDG_STATE_HOME (~/.local/state): the
+    # standard spot for state that a later run reuses. Shared by the ROS node
+    # (its `calibration_path` parameter has the same default) and every non-ROS
+    # consumer, so whichever process calibrated the gripper, the others trust
+    # the same record. NOT ~/.cache: a cache cleaner wiping it would lock the
+    # gripper "not calibrated" for no reason. `{name}` is the gripper's name.
+    DEFAULT_CALIBRATION_PATH = os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
         "ar_gripper",
-        "servo_position.json",
+        "{name}_calibration.json",
     )
     MIN_PERCENT = 0.0
     MAX_PERCENT = 100.0
@@ -85,42 +85,52 @@ class ARGripperStandalone:
         baud=115200,
         servo_id=1,
         name="primary",
-        servo_position_path=DEFAULT_SERVO_POSITION_PATH,
+        calibration_path=DEFAULT_CALIBRATION_PATH,
         device=None,
-        calibrate_on_init=True,
+        start_checks=True,
+        homing=Gripper.HOMING_CLOSE,
     ):
-        """Build the serial device + gripper and run the startup calibration flow.
+        """Open the bus, build the gripper and run the read-only start checks.
+
+        Nothing moves, ever, as a result of constructing this. Whatever state
+        the gripper is found in, construction succeeds; a doubtful state locks
+        the regular commands (``set_goal``, ``open``, ``close``, ``release``,
+        ``halt``, ``write_goal_ticks``), which then raise :class:`GripperLocked`
+        naming the reason and the way out. ``lock`` says what it is.
 
         :param port: serial port to open (ignored when ``device`` is injected).
         :param baud: baud rate for the RS-485 bus.
         :param servo_id: Feetech servo RS-485 ID for this gripper.
-        :param name: gripper name (used for the joint name / logging).
-        :param servo_position_path: JSON file used to remember the last encoder
-            position so a valid saved value can skip a physical rehome. Defaults to
-            ``DEFAULT_SERVO_POSITION_PATH`` (the same file the ROS node uses) so every
-            way of running the gripper shares one calibration and a fresh process does
-            not rehome just because a different process used it. Pass ``None`` to
-            disable persistence (always rehomes on init, never writes a file).
+        :param name: gripper name (used for the joint name, logging and the
+            default record file).
+        :param calibration_path: the calibration record file; ``{name}`` is
+            replaced by ``name``. Defaults to one file per gripper under
+            XDG_STATE_HOME, the same file the ROS node uses. ``None`` keeps the
+            record in memory only (hardware-free backends, tests).
         :param device: an already-open ``USB2FeetechDevice`` to share (the ROS
             node injects one device across all grippers on the bus). When
             ``None`` a new device is opened from ``port``/``baud``.
-        :param calibrate_on_init: when ``True`` (default, current behaviour) run
-            the load/verify/calibrate/save flow on construction. When ``False``
-            skip it — an opt-in "connect only" for a policy loop that drives raw
-            ticks and does not want an automatic physical rehome. ``_init_servo``
-            (config-register writes) always runs when the ``Gripper`` is built.
+        :param start_checks: run the start checks now (default). ``False``
+            leaves the gripper locked "not calibrated" until
+            :meth:`run_start_checks` is called, for a caller that has to do
+            something first (the ROS node advertises its endpoints).
+        :param homing: which hard stop :meth:`calibrate` homes against.
         """
         self.name = name
-        self._servo_position_path = (
-            os.path.expanduser(servo_position_path)
-            if servo_position_path
-            else servo_position_path
-        )
+        if calibration_path:
+            calibration_path = calibration_path.format(name=name)
+        self._calibration_path = calibration_path
 
         if device is None:
             device = USB2FeetechDevice(port, baudrate=baud)
         self._device = device
-        self.gripper = Gripper(device, name, servo_id)
+        self.gripper = Gripper(
+            device,
+            name,
+            servo_id,
+            store=CalibrationStore(calibration_path),
+            homing=homing,
+        )
         self._holding_torque = self.gripper.HOLDING_TORQUE
         # Last position this driver commanded, in metres, or None when nothing
         # is outstanding (nothing commanded yet, torque released, just homed).
@@ -129,47 +139,67 @@ class ARGripperStandalone:
         # through ``set_goal``. Without it "stopped BEFORE the requested
         # position" has nothing to be measured against.
         self._goal_position_m = None
+        # The last state read in full, reported again (marked locked) while
+        # a servo fault makes every read fail.
+        self._last_state = None
 
-        if self._servo_position_path is not None:
-            os.makedirs(os.path.dirname(self._servo_position_path), exist_ok=True)
+        if start_checks:
+            self.run_start_checks()
 
-        if calibrate_on_init:
-            self.run_startup_calibration()
+    # -- start checks, locks, calibration (maintenance) ------------------------------
+    def run_start_checks(self):
+        """Run the read-only start checks (see ``ar_gripper.calibration``).
 
-    # -- startup calibration / persistence -------------------------------------------
-    def run_startup_calibration(self):
-        """Reuse a valid saved position, else physically rehome and persist.
-
-        Runs automatically from ``__init__`` when ``calibrate_on_init`` is True.
-        Exposed so the ROS node can advertise its action/service endpoints first
-        (matching the pre-shim ordering) and then trigger calibration. Raises
-        ``CalibrationError`` if a required rehome fails.
+        :returns: the :class:`~ar_gripper.calibration.StartCheckReport`;
+            ``str()`` of it is one line per check.
         """
-        previous_position = self._load_saved_position()
-        if previous_position is None or not self.gripper.verify_calibrated(
-            previous_position
-        ):
-            if not self.gripper.calibrate():
-                raise CalibrationError("Gripper calibration failed")
-            self.save_position()
-        else:
-            logger.info("Using previous gripper calibration")
+        return self.gripper.start_checks()
 
-    def _load_saved_position(self):
-        if self._servo_position_path is None:
-            return None
-        try:
-            with open(self._servo_position_path, "r") as f:
-                return (json.load(f))[self.SAVED_POSITION_KEY]
-        except (FileNotFoundError, json.decoder.JSONDecodeError, KeyError):
-            return None
+    @property
+    def lock(self):
+        """The lock on the regular commands, or ``None`` when ready."""
+        return self.gripper.lock
 
-    def save_position(self):
-        """Persist the current encoder position (no-op when persistence is off)."""
-        if self._servo_position_path is None:
-            return
-        with open(self._servo_position_path, "w") as f:
-            json.dump({self.SAVED_POSITION_KEY: self.gripper.get_servo_position()}, f)
+    @property
+    def locked(self):
+        return self.gripper.locked
+
+    def acknowledge(self, reason):
+        """Clear the named lock if its cause allows; see ``Gripper.acknowledge``.
+
+        :returns: ``(accepted, message)``.
+        """
+        return self.gripper.acknowledge(reason)
+
+    def calibrate(self, jaws_empty=False):
+        """Home on request, measuring first and committing last.
+
+        See ``Gripper.calibrate``. :returns: a ``CalibrationResult`` (truthy on
+        success, ``.message``, ``.steps``).
+        """
+        # Homing re-references position, and moves the fingers itself; whatever
+        # was commanded beforehand describes nothing that is still true.
+        self._goal_position_m = None
+        return self.gripper.calibrate(jaws_empty=jaws_empty)
+
+    def nullify_calibration(self):
+        """Mark the calibration invalid now: use it when maintenance STARTS."""
+        self.gripper.nullify("nullify command")
+
+    def maintenance_move(self, ticks, torque, wait_s=0.0):
+        """Raw move regardless of lock; nullifies the calibration."""
+        self._goal_position_m = None
+        return self.gripper.maintenance_move(ticks, torque, wait_s=wait_s)
+
+    def maintenance_release(self):
+        """Torque off regardless of lock; nullifies the calibration."""
+        self._goal_position_m = None
+        return self.gripper.maintenance_release()
+
+    def _require_unlocked(self, what):
+        lock = self.gripper.lock
+        if lock is not None:
+            raise GripperLocked(lock, what)
 
     # -- state / reads ----------------------------------------------------------------
     @property
@@ -295,19 +325,43 @@ class ARGripperStandalone:
         )
 
     def get_state(self):
-        """Snapshot of gripper state as a plain dict (all reads are live)."""
-        percent = self.gripper.get_position()
-        load = self.gripper.get_effort()
-        return {
-            "position_m": self.percent_to_stroke(percent),
-            "position_pct": percent,
-            "ticks": self.gripper.get_servo_position(),
-            "load": load,
-            "effort_N": self.percent_to_effort(load),
-            "temperature": self.gripper.get_temperature(),
-            "calibrated": self.gripper.calibrated,
-            "moving": bool(self.gripper.servo.moving_sign),
-        }
+        """Snapshot of gripper state as a plain dict (all reads are live).
+
+        Also the running fault check: a servo fault makes every read fail, and
+        the first one that does latches the "servo fault" lock. The snapshot
+        then repeats the last good readings, with the lock, rather than raising
+        -- a faulted gripper still has to be able to say that it is locked.
+        """
+        try:
+            # Status first: the one read that reports a fault instead of
+            # raising on it, so a fault latches whichever way it shows up.
+            self.gripper.check_status()
+            percent = self.gripper.get_position()
+            load = self.gripper.get_effort()
+            state = {
+                "position_m": self.percent_to_stroke(percent),
+                "position_pct": percent,
+                "ticks": self.gripper.get_servo_position(),
+                "load": load,
+                "effort_N": self.percent_to_effort(load),
+                "temperature": self.gripper.get_temperature(),
+                "moving": bool(self.gripper.servo.moving_sign),
+            }
+        except ResponseError as exc:
+            self.gripper.latch_fault(exc.value, "reading state")
+            if self._last_state is None:
+                raise
+            state = dict(self._last_state, moving=False)
+        else:
+            self._last_state = state
+        lock = self.gripper.lock
+        state.update(
+            calibrated=self.gripper.calibrated,
+            locked=lock is not None,
+            lock_reason="" if lock is None else lock.reason.value,
+            lock_detail="" if lock is None else lock.detail,
+        )
+        return state
 
     # -- commands ---------------------------------------------------------------------
     def set_goal(self, pos, unit="m", effort=None, blocking=True):
@@ -322,6 +376,7 @@ class ARGripperStandalone:
             waiting; for tighter loop-rate control prefer ``write_goal_ticks``.
         """
         percent = self._to_percent(pos, unit)
+        self._require_unlocked("set_goal")
         closing_torque = (
             self.gripper.MAX_TORQUE
             if effort is None
@@ -347,23 +402,27 @@ class ARGripperStandalone:
         prior ``set_goal`` / ``close``); this only writes the target position.
         """
         ticks = int(ticks)
+        self._require_unlocked("write_goal_ticks")
         self._goal_position_m = self.percent_to_stroke(self._to_percent(ticks, "ticks"))
         self.gripper.servo.goal_position = ticks
 
     def open(self):
         """Fully open at full torque."""
+        self._require_unlocked("open")
         self._goal_position_m = self.FINGER_OPEN_POS
         return self.gripper.open()
 
     def close(self):
         """Fully close at full torque (holding torque applied on stall)."""
+        self._require_unlocked("close")
         self._goal_position_m = self.FINGER_CLOSED_POS
         return self.gripper.goto_position(
             0, self.gripper.MAX_TORQUE, holding_torque=self._holding_torque
         )
 
     def release(self):
-        """Disable torque so the fingers go slack."""
+        """Disable torque so the fingers go slack (regular channel)."""
+        self._require_unlocked("release")
         # Slack fingers are not on their way anywhere: no goal is outstanding,
         # and wherever they end up says nothing about what they stopped on.
         self._goal_position_m = None
@@ -371,20 +430,11 @@ class ARGripperStandalone:
 
     def halt(self):
         """Stop motion by commanding the current position as the goal."""
+        self._require_unlocked("halt")
         # The goal becomes wherever the fingers are, so nothing is outstanding
         # and nothing was stopped short of anything.
         self._goal_position_m = None
         return self.gripper.halt()
-
-    def calibrate(self):
-        """Run the homing routine; persist the new position on success."""
-        # Homing re-references position, and moves the fingers itself; whatever
-        # was commanded beforehand describes nothing that is still true.
-        self._goal_position_m = None
-        result = self.gripper.calibrate()
-        if result:
-            self.save_position()
-        return result
 
     # -- unit conversions -------------------------------------------------------------
     def _to_percent(self, pos, unit):

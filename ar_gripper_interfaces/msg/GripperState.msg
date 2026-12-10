@@ -42,4 +42,18 @@ uint8 CLOSING          = 5  # short of a narrower requested position, nothing st
 uint8           object_detection_status
 
 bool            moving
+# The calibration record is valid. A gripper can be calibrated and locked at
+# once (holding at start, a servo fault): the lock is what stops commands.
 bool            calibrated
+
+# Whether the regular channel (the gripper_cmd action) is locked, and why.
+# While locked every goal is rejected. lock_reason is one of the wire names
+# below; it is also what the acknowledge service takes.
+#   "servo not answering", "servo fault", "holding at start"
+#       -> cleared by the acknowledge service (the first two once the cause
+#          has gone); calibration kept.
+#   "not calibrated", "servo changed", "position out of range"
+#       -> cleared only by a successful calibrate.
+bool            locked
+string          lock_reason
+string          lock_detail

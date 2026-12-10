@@ -131,9 +131,11 @@ def test_the_open_drive_lifts_the_calibrated_limits_before_it_moves(
     assert _wait_for(lambda: _goals(fake))
 
     # Nothing of the calibrated stroke is left in force.
+    # (Not the zero offset: every re-reference the drive makes rewrites it, as
+    # the servo's own re-zero does. What matters is that it went to 0 BEFORE
+    # the first goal -- here it already was, so it was not written at all.)
     assert gripper.servo.min_position_limit == 0
     assert gripper.servo.max_position_limit == 4095
-    assert gripper.servo.position_correction == 0
     assert gripper.servo.torque_limit == pytest.approx(gripper.FINGER_SERVICE_TORQUE)
 
     # And the one register that would have refused the goal was lifted BEFORE
@@ -163,12 +165,16 @@ def test_the_open_drive_lifts_limits_that_are_wrong_rather_than_merely_stale(
     gripper.servo.max_position_limit = 1000
     gripper.servo.position_correction = 100
 
+    fake.trace.clear()
+
     gripper.finger_service_open()
     assert _wait_for(lambda: _goals(fake))
 
     assert gripper.servo.min_position_limit == 0
     assert gripper.servo.max_position_limit == 4095
-    assert gripper.servo.position_correction == 0
+    writes = _writes(fake)
+    first_goal = next(i for i, (addr, _) in enumerate(writes) if addr == GOAL_POSITION)
+    assert (POSITION_CORRECTION, [0, 0]) in writes[:first_goal]
 
 
 def test_the_open_drive_goes_past_the_calibrated_open_stop(

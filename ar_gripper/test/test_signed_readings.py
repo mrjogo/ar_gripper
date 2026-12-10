@@ -50,14 +50,14 @@ def make_servo(fake_serials, fast_clock):
     """A calibrated Gripper over a FakeServo configured for this test."""
     from ar_gripper.feetech import USB2FeetechDevice
     from ar_gripper.gripper import Gripper
-    from ar_gripper.mock import FakeServo
+    from ar_gripper.mock import FakeServo, make_ready
 
     def _make(**servo_kwargs):
         device = USB2FeetechDevice("/dev/fake")
         fake = fake_serials[-1]
         fake.servos[SID] = FakeServo(**servo_kwargs)
         gripper = Gripper(device, "primary", SID)
-        gripper._calibrated = True
+        make_ready(gripper, fake.servos[SID])
         fake.trace.clear()
         return gripper, fake.servos[SID], fake
 
@@ -147,7 +147,7 @@ def test_homing_is_the_same_whichever_way_load_reads(make_gripper, sign):
         servo_id=SID, load_sequence=[sign * v for v in (5, 15, 15, 0)]
     )
     fake.trace.clear()
-    assert gripper.calibrate() is True
+    assert gripper.calibrate(jaws_empty=True).success is True
     assert _hex(fake.trace) == GOLDEN["ops"]["calibrate"]
 
 
@@ -155,7 +155,7 @@ def test_small_negative_load_at_rest_still_homes(make_gripper):
     """Read unsigned, -0.5 % was 102.9 %: homing saw "contact" and never closed."""
     gripper, fake = make_gripper(servo_id=SID, load_sequence=[-0.5, 15, 15, 0])
     fake.trace.clear()
-    assert gripper.calibrate() is True
+    assert gripper.calibrate(jaws_empty=True).success is True
     goal_closed = bytes(
         [0xFF, 0xFF] + (body := [SID, 5, 0x03, 0x2A, 0xFF, 0x0F]) + [checksum(body)]
     )

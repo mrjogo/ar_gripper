@@ -1,5 +1,5 @@
 from control_msgs.action import GripperCommand
-from std_srvs.srv import Empty
+from ar_gripper_interfaces.srv import Calibrate
 from rclpy.action import ActionClient
 
 
@@ -24,15 +24,28 @@ class ARGripper:
     def _connect_to_calibrate_srv(self):
         service_name = self.name + "/calibrate"
         self._node.get_logger().info(f"Waiting for service {service_name}...")
-        self._calibrate_srv = self._node.create_client(Empty, service_name)
+        self._calibrate_srv = self._node.create_client(Calibrate, service_name)
         self._calibrate_srv.wait_for_service()
         self._node.get_logger().info(f"Connected to service {service_name}")
 
-    def calibrate(self):
+    def calibrate(self, jaws_empty=False):
+        """Ask the driver to calibrate (maintenance channel).
+
+        ``jaws_empty`` is the caller's statement that nothing is between the
+        fingers; the driver needs it when it has no record to check the result
+        against. Returns the service response (``success``, ``message``,
+        ``steps``).
+        """
         self._node.get_logger().info("argripper_interface: calibrate")
-        self._calibrate_srv.call(Empty.Request())
-        self._grip_value = self.GRIP_MAX
-        self._node.get_logger().info("argripper_interface: calibrate done")
+        request = Calibrate.Request()
+        request.jaws_empty = jaws_empty
+        response = self._calibrate_srv.call(request)
+        if response.success:
+            self._grip_value = self.GRIP_MAX
+        self._node.get_logger().info(
+            f"argripper_interface: calibrate: {response.message}"
+        )
+        return response
 
     def open_step(self):
         self._grip_value = self._grip_value + self._grip_step
