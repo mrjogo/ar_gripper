@@ -233,7 +233,8 @@ class ARGripperStandalone:
         nothing commanded, or a position that is not referenced to anything.
 
         :param position_m: measured finger position, metres.
-        :param effort_N: measured effort, newtons.
+        :param effort_N: measured effort, newtons, signed by the direction
+            the servo pushes.
         :param goal_position_m: last commanded position in metres, or ``None``.
         :param calibrated: whether position means anything yet.
         :returns: a :class:`GraspState`.
@@ -245,7 +246,9 @@ class ARGripperStandalone:
         # Stopped short of where it was sent, while still pushing: something is
         # in the way. Effort alone does not mean contact -- holding torque at
         # the goal reads the same -- which is why both halves are required.
-        stalled = commanded and not reached_goal and effort_N > 0
+        # Effort is signed by the direction the servo pushes, so it is the size
+        # that says whether anything is pushing.
+        stalled = commanded and not reached_goal and abs(effort_N) > 0
 
         closing = commanded and goal_position_m < position_m
         if not commanded or not calibrated:

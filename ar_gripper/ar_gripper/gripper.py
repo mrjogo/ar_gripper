@@ -73,6 +73,10 @@ class Gripper:
     OVERLOAD_TORQUE = 30
     HOLDING_TORQUE = 10
     _CALIBRATION_TORQUE = 10
+    # Load that counts as contact while homing. A stalled close reads the load
+    # register at exactly the torque limit, so the limit itself has no margin:
+    # one count of sag (9.9 %) would read as "not touching yet".
+    _HOMING_CONTACT_LOAD = 0.8 * _CALIBRATION_TORQUE
 
     _WAIT_CHECK_TIME_S = 0.1
     # The inrush wait in _goto_position has nothing to read and nothing to do,
@@ -176,8 +180,9 @@ class Gripper:
         servo.max_position_limit = 4095
         servo.position_correction = 0
         tries = 0
-        # move fingers together until they touch
-        while servo.present_load < 10:
+        # move fingers together until they touch. Load is signed (its sign is
+        # the direction the servo pushes), so contact is judged on its size.
+        while abs(servo.present_load) < self._HOMING_CONTACT_LOAD:
             if tries >= 3:
                 raise CalibrationError("calibration failed: homing failed")
             servo.reset_current_position()
@@ -188,7 +193,7 @@ class Gripper:
 
         retreat_count = 0
         # retreat until there is no load anymore
-        while servo.present_load > 0:
+        while abs(servo.present_load) > 0:
             if retreat_count >= 5:
                 raise CalibrationError(
                     "calibration failed: couldn't retreat from home position"
@@ -654,7 +659,10 @@ class Gripper:
             if deadline.elapsed() < INRUSH_TIME:
                 time.sleep(self._INRUSH_POLL_TIME_S)
                 continue
-            current = self.servo.present_current
+            # The register is signed by direction; the detector compares sizes.
+            # A reading with the direction bit clear is exactly what it was
+            # before the driver decoded the sign.
+            current = abs(self.servo.present_current)
             # Accumulate samples to average for baseline
             if num_samples <= BASELINE_SAMPLES:
                 num_samples += 1

@@ -10,6 +10,19 @@ from ar_gripper import tracing
 logger = logging.getLogger(__name__)
 
 
+def decode_sign_magnitude(raw, sign_bit):
+    """Decode a Feetech sign-magnitude register value.
+
+    The servo reports direction in one bit and size in the bits below it,
+    rather than as two's complement. Which bit depends on the register: 15
+    for position, speed and current, 10 for load.
+    """
+    sign = 1 << sign_bit
+    if raw & sign:
+        return -int(raw & (sign - 1))
+    return int(raw & (sign - 1))
+
+
 class ResponseError(Exception):
     def __init__(self, value):
         self.value = value
@@ -429,7 +442,7 @@ class FeetechSMSServo(FeetechServo):
             raise ValueError(
                 "Maximum input voltage must be between 0 and 25.4V"
             )
-        data = [int(value * 10)]
+        data = [round(value * 10)]
         self._write_address(self._MAX_INPUT_VOLTAGE_ADDR, data)
 
     @property
@@ -443,7 +456,7 @@ class FeetechSMSServo(FeetechServo):
             raise ValueError(
                 "Maximum input voltage must be between 0 and 25.4V"
             )
-        data = [int(value * 10)]
+        data = [round(value * 10)]
         self._write_address(self._MIN_INPUT_VOLTAGE_ADDR, data)
 
     @property
@@ -455,7 +468,7 @@ class FeetechSMSServo(FeetechServo):
     def max_torque(self, value):
         if not 0.0 <= value <= 100.0:
             raise ValueError("Maximum torque must be between 0 and 100%")
-        value = int(value * 10)
+        value = round(value * 10)
         data = [value & 0xFF, value >> 8 & 0xFF]
         self._write_address(self._MAX_TORQUE_ADDR, data)
 
@@ -521,7 +534,7 @@ class FeetechSMSServo(FeetechServo):
     def minimum_startup_force(self, value):
         if not 0.0 <= value <= 100.0:
             raise ValueError("Minimum startup force must be between 0 and 100%")
-        value = int(value * 10)
+        value = round(value * 10)
         data = [value & 0xFF, value >> 8 & 0xFF]
         self._write_address(self._MINIMUM_STARTUP_FORCE_ADDR, data)
 
@@ -742,7 +755,7 @@ class FeetechSMSServo(FeetechServo):
     def torque_limit(self, value):
         if not 0.0 <= value <= 100.0:
             raise ValueError("Torque limit must be between 0 and 100%")
-        value = int(value * 10)
+        value = round(value * 10)
         data = [value & 0xFF, value >> 8 & 0xFF]
         self._write_address(self._TORQUE_LIMIT_ADDR, data)
 
@@ -766,17 +779,28 @@ class FeetechSMSServo(FeetechServo):
 
     @property
     def present_velocity(self):
+        """Signed speed, steps/s.
+
+        Unlike the goal speed (see ``drive_speed``), this register is plain
+        steps/s, with the direction in bit 15.
+        """
         data = self._read_address(self._PRESENT_VELOCITY_ADDR, 2)
-        return int(data[0] | data[1] << 8) * 50
+        return decode_sign_magnitude(data[0] | data[1] << 8, 15)
 
     @property
     def present_load(self):
+        """Signed load, percent of maximum. The direction is bit 10.
+
+        The magnitude is 0-1000 in 0.1 % steps, and bit 10 (1024) says which
+        way the servo is pushing. Reading it unsigned turns a small push one
+        way into a reading above 100 %.
+        """
         data = self._read_address(self._PRESENT_LOAD_ADDR, 2)
-        return int(data[0] | data[1] << 8) * 0.1
+        return decode_sign_magnitude(data[0] | data[1] << 8, 10) * 0.1
 
     @property
     def present_voltage(self):
-        data = self._read_address(self._PRESENT_VELOCITY_ADDR, 1)
+        data = self._read_address(self._PRESENT_VOLTAGE_ADDR, 1)
         return data[0] * 0.1
 
     @property
@@ -804,8 +828,9 @@ class FeetechSMSServo(FeetechServo):
 
     @property
     def present_current(self):
+        """Signed motor current, mA. The direction is bit 15."""
         data = self._read_address(self._PRESENT_CURRENT_ADDR, 2)
-        return int(data[0] | data[1] << 8) * 6.5
+        return decode_sign_magnitude(data[0] | data[1] << 8, 15) * 6.5
 
     def reset_current_position(self):
         """
