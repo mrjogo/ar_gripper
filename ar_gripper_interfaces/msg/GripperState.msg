@@ -10,7 +10,7 @@
 std_msgs/Header header
 string          name                     # gripper name, as used in its action/service namespace (e.g. "primary"); its finger joint in /joint_states is "<name>_ar_gripper_body_finger1"
 float64         position                 # metres, one finger's travel
-float64         effort                   # newtons
+float64         effort                   # newtons; on hardware negative while closing, positive while opening
 
 # Whether the fingers stopped on something, and which way they were travelling
 # when they did. Four values rather than a bool because the direction is

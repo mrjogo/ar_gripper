@@ -73,6 +73,10 @@ class Gripper:
     OVERLOAD_TORQUE = 30
     HOLDING_TORQUE = 10
     _CALIBRATION_TORQUE = 10
+    # Load that counts as contact while homing. A stalled close reads the load
+    # register at exactly the torque limit, so the limit itself has no margin:
+    # one count of sag (9.9 %) would read as "not touching yet".
+    _HOMING_CONTACT_LOAD = 0.8 * _CALIBRATION_TORQUE
 
     _WAIT_CHECK_TIME_S = 0.1
     # The inrush wait in _goto_position has nothing to read and nothing to do,
@@ -178,7 +182,7 @@ class Gripper:
         tries = 0
         # move fingers together until they touch. Load is signed (its sign is
         # the direction the servo pushes), so contact is judged on its size.
-        while abs(servo.present_load) < 10:
+        while abs(servo.present_load) < self._HOMING_CONTACT_LOAD:
             if tries >= 3:
                 raise CalibrationError("calibration failed: homing failed")
             servo.reset_current_position()

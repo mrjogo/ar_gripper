@@ -56,7 +56,7 @@ HOMING_LOAD_SEQUENCE = (5, 15, 15, 0)
 
 def _encode_sign_magnitude(value, sign_bit):
     """The servo's encoding for signed registers: size, plus a direction bit."""
-    return (1 << sign_bit) | -value if value < 0 else value
+    return ((1 << sign_bit) | -value) if value < 0 else value
 
 
 def checksum(values):
