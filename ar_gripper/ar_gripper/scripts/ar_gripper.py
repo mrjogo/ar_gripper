@@ -716,9 +716,9 @@ class ARGripperNode(Node):
             )
             self._mock_bus, _ = install_ros_node_loopback()
 
-        # Enabled BEFORE the first servo is built, so the startup homing --
-        # the longest and least observable motion the driver makes -- is in the
-        # trace rather than missing from the front of it.
+        # Enabled BEFORE the first servo is built, so the start checks (and,
+        # on a hardware-free backend, the model's homing) are in the trace
+        # rather than missing from the front of it.
         self._bus_trace = None
         self._bus_trace_path = bus_trace_path
         self._position_sampler = None
@@ -807,9 +807,9 @@ class ARGripperNode(Node):
             # MultiThreadedExecutor is what avoids it.
             #
             # It also removes the need for a temporary bootstrap executor:
-            # startup calibration runs synchronously inside this constructor,
-            # before main() ever spins the driver node, and this executor is
-            # already running by then.
+            # the model's start-up calibration runs synchronously inside this
+            # constructor, before main() ever spins the driver node, and this
+            # executor is already running by then.
             self._isaac_node = rclpy.create_node(
                 "ar_gripper_isaac_bus",
                 parameter_overrides=[
