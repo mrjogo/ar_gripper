@@ -61,8 +61,9 @@ _REGISTER_NAMES = {
     0x2E: "drive_speed",
     0x30: "torque_limit",
     0x38: "present_position",
-    0x3A: "present_voltage",
+    0x3A: "present_velocity",
     0x3C: "present_load",
+    0x3E: "present_voltage",
     0x42: "moving_sign",
     0x45: "present_current",
 }

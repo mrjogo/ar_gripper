@@ -176,8 +176,9 @@ class Gripper:
         servo.max_position_limit = 4095
         servo.position_correction = 0
         tries = 0
-        # move fingers together until they touch
-        while servo.present_load < 10:
+        # move fingers together until they touch. Load is signed (its sign is
+        # the direction the servo pushes), so contact is judged on its size.
+        while abs(servo.present_load) < 10:
             if tries >= 3:
                 raise CalibrationError("calibration failed: homing failed")
             servo.reset_current_position()
@@ -188,7 +189,7 @@ class Gripper:
 
         retreat_count = 0
         # retreat until there is no load anymore
-        while servo.present_load > 0:
+        while abs(servo.present_load) > 0:
             if retreat_count >= 5:
                 raise CalibrationError(
                     "calibration failed: couldn't retreat from home position"
@@ -654,7 +655,10 @@ class Gripper:
             if deadline.elapsed() < INRUSH_TIME:
                 time.sleep(self._INRUSH_POLL_TIME_S)
                 continue
-            current = self.servo.present_current
+            # The register is signed by direction; the detector compares sizes.
+            # A reading with the direction bit clear is exactly what it was
+            # before the driver decoded the sign.
+            current = abs(self.servo.present_current)
             # Accumulate samples to average for baseline
             if num_samples <= BASELINE_SAMPLES:
                 num_samples += 1

@@ -54,6 +54,11 @@ __all__ = [
 HOMING_LOAD_SEQUENCE = (5, 15, 15, 0)
 
 
+def _encode_sign_magnitude(value, sign_bit):
+    """The servo's encoding for signed registers: size, plus a direction bit."""
+    return (1 << sign_bit) | -value if value < 0 else value
+
+
 def checksum(values):
     """Feetech checksum: bitwise-NOT of the byte sum, mod 256 (mirrors feetech.py)."""
     return (~sum(values)) % 256
@@ -82,6 +87,9 @@ class FakeServo:
       load`` (load from the obstruction model, never from ``load_sequence``),
       quantised to the register's 6.5 mA/LSB resolution. ``current_value`` is
       ``None`` by default.
+    * Load and current are encoded the servo's way, size plus a direction bit
+      (bit 10 for load, bit 15 for current), so a negative value in
+      ``load_sequence`` or ``current_value`` reads back negative.
     * ``moving_sign`` (0x42) yields ``moving`` (0 == stopped by default) unless
       travelling: then it reports 1 while short of the target, and continues to
       report 1 for ``stall_moving_reads`` further reads after contact -- modeling
@@ -128,7 +136,7 @@ class FakeServo:
         self._stall_moving_left = stall_moving_reads
         self.moving = 0
         self.temperature = 25
-        self.voltage_raw = 120  # -> present_voltage 12.0V (read off 0x3A)
+        self.voltage_raw = 120  # -> present_voltage 12.0V (read off 0x3E)
         self._apply_init_defaults()
 
     @property
@@ -192,7 +200,7 @@ class FakeServo:
         self.reg[0x22] = 20  # protection_torque == 20
         self.reg[0x23] = 30  # protection_time raw*10 == 300
         self.reg[0x21] = 0  # drive_mode == 0
-        self.reg[0x3A] = self.voltage_raw  # present_voltage reads 0x3A (per feetech.py)
+        self.reg[0x3E] = self.voltage_raw  # present_voltage
         self.reg[0x3F] = self.temperature & 0xFF  # present_temperature
 
     def _set_word(self, addr, value):
@@ -209,11 +217,13 @@ class FakeServo:
             return self._encode_position(self.present_position_value)[:n]
         if addr == self.PRESENT_LOAD:
             self._advance()
-            raw = int(round(self._load_now() * 10))
+            raw = _encode_sign_magnitude(int(round(self._load_now() * 10)), 10)
             return bytes([raw & 0xFF, (raw >> 8) & 0xFF])[:n]
         if addr == self.PRESENT_CURRENT:
             self._advance()
-            raw = int(round(self._current_ma() / self.CURRENT_LSB_MA))
+            raw = _encode_sign_magnitude(
+                int(round(self._current_ma() / self.CURRENT_LSB_MA)), 15
+            )
             return bytes([raw & 0xFF, (raw >> 8) & 0xFF])[:n]
         if addr == self.MOVING_SIGN:
             self._advance()
