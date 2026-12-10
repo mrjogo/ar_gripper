@@ -966,6 +966,11 @@ class Gripper:
         logger.info("finger service: open drive stopped, torque off")
 
     def set_torque(self, torque):
+        # Sets only the limit. Nothing in the driver writes torque_enable on:
+        # the servo drives once a goal is written, and every path writes the
+        # goal it wants. Keep it that way -- after a power-up the goal register
+        # reads 0 (below the open limit), so enabling torque before writing a
+        # goal would drive the fingers toward that stale 0.
         if torque > self.MAX_TORQUE:
             raise ValueError(f"torque {torque} exceeds max torque {self.MAX_TORQUE}")
         self.servo.torque_limit = torque
