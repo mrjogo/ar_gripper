@@ -214,8 +214,10 @@ class ARGripper:
     def _handle_calibrate(self, request, response):
         if self._goal_active():
             return self._reply(
-                response, False, "calibrate refused, nothing moved: a gripper goal "
-                "is executing; wait for it or cancel it"
+                response,
+                False,
+                "calibrate refused, nothing moved: a gripper goal "
+                "is executing; wait for it or cancel it",
             )
         result = self._standalone.calibrate(jaws_empty=request.jaws_empty)
         response.steps = list(result.steps)
@@ -246,7 +248,11 @@ class ARGripper:
             True,
             f"goal {request.goal_ticks} at {request.torque:g}% written; position "
             f"{outcome['position_ticks']}, load {outcome['load']:+.1f}%"
-            + ("" if stopped is None else f", {'stopped' if stopped else 'still moving'}")
+            + (
+                ""
+                if stopped is None
+                else f", {'stopped' if stopped else 'still moving'}"
+            )
             + "; calibration nullified",
         )
 
@@ -456,7 +462,9 @@ class ARGripper:
             # call): aborted, never executed.
             lock = self.gripper.lock
             if lock is not None:
-                self._node.get_logger().warn(f"Aborting goal, gripper is locked: {lock}")
+                self._node.get_logger().warn(
+                    f"Aborting goal, gripper is locked: {lock}"
+                )
                 with self._goal_lock:
                     if goal_handle.is_active:
                         goal_handle.abort()

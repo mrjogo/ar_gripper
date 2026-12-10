@@ -97,7 +97,7 @@ def test_the_action_server_does_not_share_the_nodes_default_callback_group(
     """A grasp occupies its execute callback for as long as the move takes.
 
     In the node's default MutuallyExclusiveCallbackGroup that would also hold
-    off the status, diagnostics and overload timers that share it, so
+    off the status and diagnostics timers that share it, so
     joint_states and diagnostics would go silent for the whole of every
     grasp -- precisely when a consumer most wants to see them.
     """

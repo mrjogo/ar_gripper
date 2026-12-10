@@ -220,8 +220,10 @@ class FakeServo:
         self.reg[addr + 1] = (value >> 8) & 0xFF
 
     def _encode_position(self, value):
-        sign = 1 if value < -1 else 0
-        return bytes([value & 0xFF, (value >> 8) & 0x7F | sign << 7])
+        # Sign-magnitude, sign in bit 15, the way feetech.py decodes it.
+        magnitude = abs(value)
+        sign = 1 if value < 0 else 0
+        return bytes([magnitude & 0xFF, (magnitude >> 8) & 0x7F | sign << 7])
 
     def read(self, addr, n):
         if addr == self.PRESENT_POSITION:

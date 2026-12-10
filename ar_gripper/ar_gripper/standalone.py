@@ -15,7 +15,6 @@ Serial ownership is exclusive: the ROS node and an external process cannot both
 hold ``/dev/ttyUSB0``. Exactly one owner at a time.
 """
 
-import json
 import logging
 import os
 from collections import namedtuple

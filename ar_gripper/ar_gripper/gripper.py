@@ -361,7 +361,9 @@ class Gripper:
         if lock is not None and lock.reason is LockReason.SERVO_FAULT:
             return
         self._lock = Lock(LockReason.SERVO_FAULT, detail)
-        logger.error(f"gripper {self.name}: servo fault, regular channel locked: {detail}")
+        logger.error(
+            f"gripper {self.name}: servo fault, regular channel locked: {detail}"
+        )
 
     def check_status(self):
         """Read the servo's status register once; latch a fault if one is set.
@@ -525,7 +527,9 @@ class Gripper:
                 if servo.present_load:
                     raise CalibrationError("could not retreat off the stop")
             retreat_tmp = servo.present_position
-            step(f"3/6 backed off the stop by {stop_tmp - retreat_tmp} ticks to no load")
+            step(
+                f"3/6 backed off the stop by {stop_tmp - retreat_tmp} ticks to no load"
+            )
 
             # -- check the result before anything is committed -------------------
             if comparable:
@@ -555,8 +559,10 @@ class Gripper:
                         "again with jaws_empty"
                     )
             else:
-                step("4/6 no comparable record; accepted on the statement that the "
-                     "jaws are empty")
+                step(
+                    "4/6 no comparable record; accepted on the statement that the "
+                    "jaws are empty"
+                )
 
             # -- commit -------------------------------------------------------------
             # From the first reset on, the old reference is gone; a failure from
@@ -591,7 +597,9 @@ class Gripper:
             self._calibrating = False
             self._lock = None
             self._ever_ready = True
-            step(f"6/6 record written{'' if self.store.path is None else ' to ' + self.store.path}; ready")
+            step(
+                f"6/6 record written{'' if self.store.path is None else ' to ' + self.store.path}; ready"
+            )
             return CalibrationResult(True, "calibrated", steps)
         except Exception as exc:
             self._calibrating = False
@@ -608,7 +616,9 @@ class Gripper:
                     outcome = "the servo's zero is back exactly as it was"
                 else:
                     self.nullify("a calibration whose zero could not be restored")
-                    outcome = "the old zero could NOT be verified, so the record is nullified"
+                    outcome = (
+                        "the old zero could NOT be verified, so the record is nullified"
+                    )
             if isinstance(exc, ResponseError):
                 self.latch_fault(exc.value, "during calibration")
             verb = "rejected" if isinstance(exc, CalibrationRejected) else "failed"
@@ -983,7 +993,9 @@ class Gripper:
             self.release()
             return True
         if not self._motion_lock.acquire(blocking=False):
-            logger.error(f"gripper {self.name}: a calibration is running, refusing the move")
+            logger.error(
+                f"gripper {self.name}: a calibration is running, refusing the move"
+            )
             return False
         try:
             return self._goto_percent(position, closing_torque, holding_torque)

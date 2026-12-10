@@ -4,7 +4,9 @@ Builds the real ``ARGripperNode`` in-process (params via a file, FakeSerial unde
 it) and drives its methods directly — no executor, no real bus. Asserts the
 GripperCommand result fields, /joint_states values, and diagnostics equal the
 golden captured from the pre-refactor node. These are characterization tests:
-they pass on ``main`` and must stay green through the shim refactor.
+they passed on ``main`` before the shim refactor and pin the node's regular
+channel; start-up itself changed on purpose (read-only checks against a
+calibration record), so the fixtures seed a valid record.
 
 Skipped automatically where rclpy is unavailable (e.g. a bare LeRobot venv).
 """
@@ -36,13 +38,22 @@ class _FakeGoalHandle:
         self.canceled_flag = True
 
 
+def _write_record(tmp_path, name):
+    """A valid record matching a default FakeServo, so the start checks pass."""
+    from ar_gripper.calibration import CalibrationStore
+    from ar_gripper.mock import FakeServo, valid_record_for
+
+    path = tmp_path / f"{name}_calibration.json"
+    CalibrationStore(str(path)).save(valid_record_for(FakeServo()))
+    return path
+
+
 @pytest.fixture
 def ros_node(fake_serials, fast_clock, tmp_path):
     """A real ARGripperNode wired to FakeSerial. Yields (node, fake, nodemod)."""
     import ar_gripper.scripts.ar_gripper as nodemod
 
-    saved = tmp_path / "servo_position.json"
-    saved.write_text('{"position": 150}')  # matches FakeServo default -> no rehome
+    record = _write_record(tmp_path, "primary")
     params = tmp_path / "params.yaml"
     params.write_text(
         "/**:\n"
@@ -50,7 +61,7 @@ def ros_node(fake_serials, fast_clock, tmp_path):
         "    port: /dev/fake\n"
         '    baud: "115200"\n'
         "    grippers: '{\"primary\": [1]}'\n"
-        f"    servo_position_path: {saved}\n"
+        f"    calibration_path: {record}\n"
     )
     rclpy.init(args=["--ros-args", "--params-file", str(params)])
     node = nodemod.ARGripperNode()
@@ -154,7 +165,7 @@ def test_diagnostics_overheating(ros_node):
     assert status.message == "OVERHEATING"
 
 
-def _write_params(tmp_path, grippers, saved_position_path):
+def _write_params(tmp_path, grippers, calibration_path):
     params = tmp_path / "params.yaml"
     params.write_text(
         "/**:\n"
@@ -162,29 +173,33 @@ def _write_params(tmp_path, grippers, saved_position_path):
         "    port: /dev/fake\n"
         '    baud: "115200"\n'
         f"    grippers: '{grippers}'\n"
-        f"    servo_position_path: {saved_position_path}\n"
+        f"    calibration_path: {calibration_path}\n"
     )
     return params
 
 
-def test_calibration_failure_exits_process(fake_serials, fast_clock, tmp_path):
-    """A failed startup rehome exits the process with the original message.
+def test_no_record_comes_up_locked_instead_of_exiting(
+    fake_serials, fast_clock, tmp_path
+):
+    """No record: the driver stays up, moves nothing, and refuses every goal.
 
-    The FakeServo's default present_load (0.0) never reaches the homing contact
-    threshold, so with no saved file to reuse, calibration fails; the shim must
-    translate ARGripperStandalone's CalibrationError into the same sys.exit the
-    pre-shim node used.
+    It used to home at once and exit the process if that failed.
     """
     import ar_gripper.scripts.ar_gripper as nodemod
+    from control_msgs.action import GripperCommand
+    from rclpy.action import GoalResponse
 
-    missing = tmp_path / "does_not_exist.json"  # forces a rehome
-    params = _write_params(tmp_path, '{"primary": [1]}', missing)
+    params = _write_params(tmp_path, '{"primary": [1]}', tmp_path / "none.json")
     rclpy.init(args=["--ros-args", "--params-file", str(params)])
+    node = None
     try:
-        with pytest.raises(SystemExit) as excinfo:
-            nodemod.ARGripperNode()
-        assert excinfo.value.code == "Gripper calibration failed"
+        node = nodemod.ARGripperNode()
+        gripper = _gripper(node)
+        assert gripper.gripper.lock.reason.value == "not calibrated"
+        assert gripper._goal_callback(GripperCommand.Goal()) == GoalResponse.REJECT
     finally:
+        if node is not None:
+            node.destroy_node()
         rclpy.shutdown()
 
 
@@ -192,16 +207,18 @@ def test_multiple_grippers_share_one_serial_bus(fake_serials, fast_clock, tmp_pa
     """Two grippers on one bus open exactly one USB2FeetechDevice (shared)."""
     import ar_gripper.scripts.ar_gripper as nodemod
 
-    saved = tmp_path / "servo_position.json"
-    saved.write_text('{"position": 150}')  # matches FakeServo default -> no rehome
-    params = _write_params(tmp_path, '{"a": [1], "b": [2]}', saved)
+    for name in ("a", "b"):
+        _write_record(tmp_path, name)
+    params = _write_params(
+        tmp_path, '{"a": [1], "b": [2]}', tmp_path / "{name}_calibration.json"
+    )
     rclpy.init(args=["--ros-args", "--params-file", str(params)])
     node = None
     try:
         node = nodemod.ARGripperNode()
         assert len(fake_serials) == 1  # single shared serial device
         assert len(node._grippers) == 2
-        assert len(node.all_servos) == 2
+        assert all(g.gripper.lock is None for g in node._grippers)
         assert sorted(g.gripper.name for g in node._grippers) == ["a", "b"]
         # Both servos (ids 1 and 2) round-trip over the one bus.
         captured = []

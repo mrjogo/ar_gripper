@@ -20,7 +20,11 @@ sys.path.insert(0, str(HERE.parents[1]))
 from ar_gripper import gripper as gripper_module  # noqa: E402
 from ar_gripper.feetech import USB2FeetechDevice  # noqa: E402
 from ar_gripper.gripper import Gripper  # noqa: E402
-from ar_gripper.mock import FakeTime, install_fake_serial, valid_record_for  # noqa: E402
+from ar_gripper.mock import (
+    FakeTime,
+    install_fake_serial,
+    valid_record_for,
+)  # noqa: E402
 
 
 def _capture(sid, prepare, run):
@@ -58,8 +62,10 @@ def main():
         sid, seed_homing, lambda g: g.calibrate(jaws_empty=True)
     )
     path.write_text(json.dumps(golden, indent=2) + "\n")
-    print(f"rewrote construct ({len(golden['construct'])} packets) and "
-          f"ops.calibrate ({len(golden['ops']['calibrate'])} packets)")
+    print(
+        f"rewrote construct ({len(golden['construct'])} packets) and "
+        f"ops.calibrate ({len(golden['ops']['calibrate'])} packets)"
+    )
 
 
 if __name__ == "__main__":

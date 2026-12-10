@@ -235,8 +235,9 @@ class StartCheckReport:
 HOLD_CHECK_READS = 3
 
 
-def run_start_checks(servo, record, open_ticks, stroke_ticks, margin_ticks,
-                     skip_holding=False):
+def run_start_checks(
+    servo, record, open_ticks, stroke_ticks, margin_ticks, skip_holding=False
+):
     """The six read-only start checks, in order; the first trip wins.
 
     Nothing is written to the servo here. That includes the configuration
@@ -265,15 +266,17 @@ def run_start_checks(servo, record, open_ticks, stroke_ticks, margin_ticks,
     try:
         status, reply_err = servo.read_status()
     except NO_ANSWER_ERRORS as exc:
-        return trip(1, "servo answers", f"no reply ({exc})",
-                    LockReason.SERVO_NOT_ANSWERING)
+        return trip(
+            1, "servo answers", f"no reply ({exc})", LockReason.SERVO_NOT_ANSWERING
+        )
     checks.append(CheckResult(1, "servo answers", True, f"servo id {servo.servo_id}"))
 
     # 2. No fault, from the status register and the reply's error byte.
     bits = status | reply_err
     if bits:
         return trip(
-            2, "no servo fault",
+            2,
+            "no servo fault",
             f"{servo.describe_status(bits)} (status 0x{status:02x}, "
             f"reply error 0x{reply_err:02x})",
             LockReason.SERVO_FAULT,
@@ -282,22 +285,37 @@ def run_start_checks(servo, record, open_ticks, stroke_ticks, margin_ticks,
 
     try:
         return _checks_after_status(
-            servo, record, open_ticks, stroke_ticks, margin_ticks, skip_holding,
-            checks, trip,
+            servo,
+            record,
+            open_ticks,
+            stroke_ticks,
+            margin_ticks,
+            skip_holding,
+            checks,
+            trip,
         )
     except ResponseError as exc:
         # A fault that appeared between the status read and a later one.
         bits = exc.value
-        return trip(2, "no servo fault", f"{servo.describe_status(bits)} "
-                    f"(reported mid-checks, reply error 0x{bits:02x})",
-                    LockReason.SERVO_FAULT)
+        return trip(
+            2,
+            "no servo fault",
+            f"{servo.describe_status(bits)} "
+            f"(reported mid-checks, reply error 0x{bits:02x})",
+            LockReason.SERVO_FAULT,
+        )
     except NO_ANSWER_ERRORS as exc:
-        return trip(1, "servo answers", f"stopped answering mid-checks ({exc})",
-                    LockReason.SERVO_NOT_ANSWERING)
+        return trip(
+            1,
+            "servo answers",
+            f"stopped answering mid-checks ({exc})",
+            LockReason.SERVO_NOT_ANSWERING,
+        )
 
 
-def _checks_after_status(servo, record, open_ticks, stroke_ticks, margin_ticks,
-                         skip_holding, checks, trip):
+def _checks_after_status(
+    servo, record, open_ticks, stroke_ticks, margin_ticks, skip_holding, checks, trip
+):
     # 3. Not driving a hold: torque on AND load nonzero. Torque on alone is
     # not enough -- an idle servo holding position reads torque on, load 0.
     if skip_holding:
@@ -306,30 +324,44 @@ def _checks_after_status(servo, record, open_ticks, stroke_ticks, margin_ticks,
         torque_on = servo.torque_enable
         # Load is read only with torque on: with torque off nothing is being
         # driven, whatever the register says.
-        loads = [servo.present_load for _ in range(HOLD_CHECK_READS)] if torque_on else [0.0]
+        loads = (
+            [servo.present_load for _ in range(HOLD_CHECK_READS)]
+            if torque_on
+            else [0.0]
+        )
         load = max(loads, key=abs)
         if torque_on and any(loads):
             goal = servo.goal_position
             present = servo.present_position
             return trip(
-                3, "not holding",
+                3,
+                "not holding",
                 f"torque on, load {load:+.1f} %, goal {goal}, present {present}; "
                 "torque left exactly as found",
                 LockReason.HOLDING_AT_START,
             )
-        checks.append(CheckResult(
-            3, "not holding",
-            True, f"torque {'on' if torque_on else 'off'}, load {load:+.1f} %"))
+        checks.append(
+            CheckResult(
+                3,
+                "not holding",
+                True,
+                f"torque {'on' if torque_on else 'off'}, load {load:+.1f} %",
+            )
+        )
 
     # 4. A record exists and is not nullified.
     if record is None:
         return trip(4, "calibration record", "no record", LockReason.NOT_CALIBRATED)
     if not record.valid:
-        return trip(4, "calibration record",
-                    f"record {record.note or 'nullified'} at {record.time}",
-                    LockReason.NOT_CALIBRATED)
-    checks.append(CheckResult(4, "calibration record", True,
-                              f"valid, written {record.time}"))
+        return trip(
+            4,
+            "calibration record",
+            f"record {record.note or 'nullified'} at {record.time}",
+            LockReason.NOT_CALIBRATED,
+        )
+    checks.append(
+        CheckResult(4, "calibration record", True, f"valid, written {record.time}")
+    )
 
     # 5. Same servo, same zero: offset and model bytes match the record.
     offset = servo.position_correction
@@ -339,22 +371,31 @@ def _checks_after_status(servo, record, open_ticks, stroke_ticks, margin_ticks,
             f"zero offset {offset} (record {record.zero_offset}), "
             f"model {_hex(model)} (record {_hex(record.model)})"
         )
-        return trip(5, "same servo and zero", detail, LockReason.SERVO_CHANGED,
-                    nullify=True)
-    checks.append(CheckResult(5, "same servo and zero", True,
-                              f"zero offset {offset}, model {_hex(model)}"))
+        return trip(
+            5, "same servo and zero", detail, LockReason.SERVO_CHANGED, nullify=True
+        )
+    checks.append(
+        CheckResult(
+            5, "same servo and zero", True, f"zero offset {offset}, model {_hex(model)}"
+        )
+    )
 
     # 6. Position within the stroke, plus a margin either side.
     present = servo.present_position
     low = open_ticks - margin_ticks
     high = record.closed_stop_ticks + margin_ticks
     if not low <= present <= high:
-        return trip(6, "position in range",
-                    f"{present} outside [{low}, {high}] "
-                    f"(stroke {stroke_ticks}, margin {margin_ticks})",
-                    LockReason.POSITION_OUT_OF_RANGE, nullify=True)
-    checks.append(CheckResult(6, "position in range", True,
-                              f"{present} in [{low}, {high}]"))
+        return trip(
+            6,
+            "position in range",
+            f"{present} outside [{low}, {high}] "
+            f"(stroke {stroke_ticks}, margin {margin_ticks})",
+            LockReason.POSITION_OUT_OF_RANGE,
+            nullify=True,
+        )
+    checks.append(
+        CheckResult(6, "position in range", True, f"{present} in [{low}, {high}]")
+    )
     return StartCheckReport(checks)
 
 
