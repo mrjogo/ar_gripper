@@ -6,7 +6,8 @@ itself up -- so both are tested here by building the real node against a stand
 -in for the simulator's side of the bridge, rather than by re-creating the
 pattern in the test.
 
-* Startup calibration runs synchronously inside ``ARGripperNode.__init__``,
+* The hardware-free backends calibrate their model at start, synchronously
+  inside ``ARGripperNode.__init__``,
   before ``main()``'s executor ever spins anything. The isaac branch starts a
   private executor for its simulator node; without it the joint-state
   subscription, the ramp timer and the ``/clock`` subscription the driver's
@@ -216,8 +217,7 @@ def test_startup_calibration_completes_inside_the_node_constructor(start_positio
     waits on.
 
     Remove that executor and this hangs on the first blocking read and then
-    fails calibration; the driver's ``sys.exit`` on that path surfaces here as
-    ``SystemExit``.
+    fails calibration, which leaves the gripper locked "not calibrated".
 
     Run from both ends of the case that used to decide it. Each homing attempt
     commands 2047 ticks (25.9 mm) of closing from wherever the finger is, so
@@ -249,8 +249,8 @@ def test_startup_calibration_completes_inside_the_node_constructor(start_positio
 
 def test_blocking_reads_from_a_driver_callback_are_never_starved():
     """The starvation harness: 40 blocking servo reads issued from inside a
-    callback in the driver node's DEFAULT callback group -- where its status,
-    diagnostics and overload timers live and do exactly this -- while the
+    callback in the driver node's DEFAULT callback group -- where its status
+    and diagnostics timers live and do exactly this -- while the
     simulator publishes throughout.
 
     All 40 must be satisfied by a real sample (``timeout_count`` 0). Put the

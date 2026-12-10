@@ -5,8 +5,7 @@
     "FINGER_CLOSED_POS": 0.0,
     "FINGER_OPEN_POS": 0.05,
     "MIN_EFFORT": 0.0,
-    "MAX_EFFORT": 1041.25,
-    "SAVED_POSITION_KEY": "position"
+    "MAX_EFFORT": 1041.25
   },
   "percent_to_stroke": [
     [

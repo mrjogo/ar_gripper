@@ -28,7 +28,9 @@ dependencies = ["pyserial"]
 # new ROS-free modules here so a non-ROS consumer gets them.
 only-include = [
     "ar_gripper/__init__.py",
+    "ar_gripper/calibration.py",
     "ar_gripper/feetech.py",
+    "ar_gripper/gripper_check.py",
     "ar_gripper/gripper.py",
     "ar_gripper/standalone.py",
     "ar_gripper/tracing.py",

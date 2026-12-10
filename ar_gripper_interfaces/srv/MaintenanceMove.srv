@@ -1,0 +1,16 @@
+# Maintenance channel: a raw move, any goal at any torque, regardless of lock.
+#
+# The calibrated position limits come off and the calibration is nullified:
+# after an arbitrary move nothing vouches for it. Recalibrate afterwards.
+
+# Raw servo goal, 0..4095 (closed is the high side).
+int32 goal_ticks
+# Torque limit, percent of stall torque, above 0 and at most 100.
+float64 torque
+# 0 writes the goal and returns; more waits up to this long for the servo to stop.
+float64 wait_s
+---
+bool success
+string message
+int32 position_ticks
+float64 load

@@ -115,11 +115,14 @@ def make_gripper(fake_serials, fast_clock):
     """Build a real ``Gripper`` on a fresh FakeSerial (fast clock installed).
 
     Returns ``(gripper, fake_serial)``. ``load_sequence`` seeds the servo's
-    present_load reads (for calibration); ``calibrated`` flips the internal flag
-    so position moves are accepted without a physical rehome.
+    present_load reads (for calibration). ``calibrated`` seeds a valid
+    calibration record matching the fake servo and runs the start checks, so
+    the gripper is READY the way a real one becomes ready; otherwise it is left
+    exactly as constructed (locked, start checks not run, nothing on the wire).
     """
     from ar_gripper.feetech import USB2FeetechDevice
     from ar_gripper.gripper import Gripper
+    from ar_gripper.mock import valid_record_for
 
     def _make(servo_id=1, name="primary", load_sequence=None, calibrated=False):
         device = USB2FeetechDevice("/dev/fake")
@@ -128,7 +131,8 @@ def make_gripper(fake_serials, fast_clock):
             fake.servo(servo_id).load_sequence = list(load_sequence)
         gripper = Gripper(device, name, servo_id)
         if calibrated:
-            gripper._calibrated = True
+            gripper.store.save(valid_record_for(fake.servo(servo_id)))
+            assert gripper.start_checks().ready
         return gripper, fake
 
     return _make
@@ -142,22 +146,22 @@ def make_standalone(fake_serials, fast_clock, tmp_path):
     load sequences / present position are controllable), then injected — the same
     injection path the ROS node uses to share one bus across grippers.
 
-    ``saved_position`` seeds the persisted json (``None`` -> no file, forcing a
-    rehome). ``present_position`` seeds the live encoder value. Returns
-    ``(standalone, fake_serial, servo_position_path)``.
+    ``calibrated`` writes a valid record for the fake servo to the record file
+    before construction (``False``: no file). ``present_position`` seeds the
+    live encoder value. Returns ``(standalone, fake_serial, record_path)``.
     """
-    import json
-
+    from ar_gripper.calibration import CalibrationStore
     from ar_gripper.feetech import USB2FeetechDevice
+    from ar_gripper.mock import valid_record_for
     from ar_gripper.standalone import ARGripperStandalone
 
     def _make(
         servo_id=1,
         name="primary",
-        saved_position=150,
+        calibrated=True,
         present_position=150,
         load_sequence=None,
-        calibrate_on_init=True,
+        start_checks=True,
         path=None,
     ):
         device = USB2FeetechDevice("/dev/fake")
@@ -167,16 +171,16 @@ def make_standalone(fake_serials, fast_clock, tmp_path):
         if load_sequence is not None:
             servo.load_sequence = list(load_sequence)
         if path is None:
-            path = tmp_path / "servo_position.json"
+            path = tmp_path / "calibration.json"
         path = Path(path)
-        if saved_position is not None:
-            path.write_text(json.dumps({"position": saved_position}))
+        if calibrated:
+            CalibrationStore(str(path)).save(valid_record_for(servo))
         standalone = ARGripperStandalone(
             servo_id=servo_id,
             name=name,
             device=device,
-            servo_position_path=str(path),
-            calibrate_on_init=calibrate_on_init,
+            calibration_path=str(path),
+            start_checks=start_checks,
         )
         return standalone, fake, path
 

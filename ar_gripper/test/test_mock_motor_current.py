@@ -35,14 +35,14 @@ def make_servo(fake_serials, fast_clock):
     """Build a calibrated Gripper over a FakeServo configured for this test."""
     from ar_gripper.feetech import USB2FeetechDevice
     from ar_gripper.gripper import Gripper
-    from ar_gripper.mock import FakeServo
+    from ar_gripper.mock import FakeServo, make_ready
 
     def _make(**servo_kwargs):
         device = USB2FeetechDevice("/dev/fake")
         fake = fake_serials[-1]
         fake.servos[SID] = FakeServo(**servo_kwargs)
         gripper = Gripper(device, "primary", SID)
-        gripper._calibrated = True
+        make_ready(gripper, fake.servos[SID])
         fake.trace.clear()
         return gripper, fake
 
@@ -110,7 +110,7 @@ def test_calibrate_homes_against_an_obstruction(fake_serials, fast_clock):
     fake = fake_serials[-1]
     fake.servos[SID] = FakeServo(travel_ticks_per_read=200, obstruction_ticks=3800)
     gripper = Gripper(device, "primary", SID)
-    assert gripper.calibrate() is True
+    assert gripper.calibrate(jaws_empty=True).success is True
     assert gripper.calibrated is True
 
 

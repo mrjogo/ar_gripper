@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from threading import Lock
 from time import perf_counter
 
@@ -104,7 +105,13 @@ class FeetechServo:
 
     device = None  # type: USB2FeetechDevice
 
-    def __init__(self, feetech_device, servo_id, retry_count=3):
+    def __init__(self, feetech_device, servo_id, retry_count=3, probe=True):
+        """
+        :param probe: read the servo once here and raise if it does not answer.
+            ``False`` builds the object without touching the bus at all, for a
+            caller that has to come up -- and say why it cannot work -- whether
+            or not the servo is there (see ``ar_gripper.calibration``).
+        """
         self.retry_count = retry_count
 
         if feetech_device is None:
@@ -113,6 +120,9 @@ class FeetechServo:
             self.device = feetech_device
 
         self._servo_id = servo_id
+        self._return_delay = None
+        if not probe:
+            return
         try:
             self._read_address(3)
             retry = False
@@ -333,8 +343,53 @@ class FeetechSMSServo(FeetechServo):
     WRITE_LOCK_DISABLE = 0
     WRITE_LOCK_ENABLE = 1
 
-    def __init__(self, feetech_device, servo_id, retry_count=3):
-        super().__init__(feetech_device, servo_id, retry_count)
+    #: Servo status bits (register 0x41, and the error byte of every reply).
+    #: Bits 2, 3 and 5 are the ones the servo's unloading condition (0x13)
+    #: cuts torque on; 32 (overload) is the one seen on this servo in service.
+    STATUS_BIT_NAMES = {
+        0: "voltage",
+        1: "angle sensor",
+        2: "overheat",
+        3: "overcurrent",
+        5: "overload",
+    }
+    _MODEL_ADDR = 0x00
+    _MODEL_LEN = 5
+
+    def __init__(self, feetech_device, servo_id, retry_count=3, probe=True):
+        super().__init__(feetech_device, servo_id, retry_count, probe=probe)
+
+    @classmethod
+    def describe_status(cls, bits):
+        """Name the set status bits, e.g. ``"overload"`` or ``"overheat, bit 6"``."""
+        names = [
+            cls.STATUS_BIT_NAMES.get(bit, f"bit {bit}")
+            for bit in range(8)
+            if bits & (1 << bit)
+        ]
+        return ", ".join(names) if names else "none"
+
+    def read_status(self):
+        """Read the status register without raising on a fault.
+
+        Every reply carries the servo's fault bits in its error byte, and a
+        normal read raises ``ResponseError`` when any are set -- which is
+        right for a command, and useless for the one question "what fault is
+        it reporting?". This read returns them instead.
+
+        :returns: ``(status_register, reply_error_byte)``. Raises
+            ``CommunicationError`` (or a serial error) only if the servo does
+            not answer.
+        """
+        data, err = self._send_instruction(
+            [0x02, self._MOVING_STATUS_ADDR, 1], exception_on_error_response=False
+        )
+        return data[0], err
+
+    @property
+    def model_bytes(self):
+        """Firmware and servo model/version bytes (0x00-0x04), as a list of ints."""
+        return list(self._read_address(self._MODEL_ADDR, self._MODEL_LEN))
 
     @property
     def firmware_version(self):
@@ -593,12 +648,43 @@ class FeetechSMSServo(FeetechServo):
 
     @position_correction.setter
     def position_correction(self, value):
+        # Sign-magnitude, the sign in bit 11 -- the same encoding the getter
+        # reads. (This used to write the low bits of the two's complement, so
+        # -277 went out as -1003; only 0 ever round-tripped.)
         if not -2047 <= value <= 2047:
             raise ValueError("Position correction must be between -2047 and 2047 steps")
         value = int(value)
-        sign = 1 if value < -1 else 0
-        data = [value & 0xFF, value & 0x7 | sign << 3]
+        magnitude = abs(value)
+        sign = 1 if value < 0 else 0
+        data = [magnitude & 0xFF, (magnitude >> 8) & 0x7 | sign << 3]
         self._write_address(self._POSITION_CORRECTION_ADDR, data)
+
+    @property
+    def position_limits_raw(self):
+        """Both position-limit registers (0x09-0x0C), four bytes exactly as stored.
+
+        Read and written as one block so a caller can put the limits back as
+        found, including values the range-checked setters refuse.
+        """
+        return list(self._read_address(self._MIN_POSITION_LIMIT_ADDR, 4))
+
+    @position_limits_raw.setter
+    def position_limits_raw(self, data):
+        self._write_address(self._MIN_POSITION_LIMIT_ADDR, [int(b) & 0xFF for b in data])
+
+    @property
+    def position_correction_raw(self):
+        """The zero-offset register's two bytes, exactly as stored.
+
+        For putting a reference back exactly as it was found: a round trip
+        through the decoded value is only as good as the codec, and this is
+        the one register where a wrong codec silently moves every position.
+        """
+        return list(self._read_address(self._POSITION_CORRECTION_ADDR, 2))
+
+    @position_correction_raw.setter
+    def position_correction_raw(self, data):
+        self._write_address(self._POSITION_CORRECTION_ADDR, [int(b) & 0xFF for b in data])
 
     @property
     def drive_mode(self):
@@ -770,6 +856,24 @@ class FeetechSMSServo(FeetechServo):
             raise ValueError("Write lock must be 0 or 1.")
         self._write_address(self._LOCK_SIGN_ADDR, [int(value)])
 
+    @contextmanager
+    def persistent_writes(self):
+        """Writes to the EEPROM area (0x00-0x27) inside this block survive a
+        power cycle.
+
+        The servo powers up with the write lock (0x37) set, and while it is set
+        a write to the EEPROM area changes only the working copy: it reads back
+        at once, and is gone after the next power cycle (bench: a min position
+        limit of 150 came back 0). The re-zero command (128 to 0x28) is the one
+        exception -- it stores the zero offset itself. The lock is set again on
+        the way out, also on failure.
+        """
+        self.write_lock = self.WRITE_LOCK_DISABLE
+        try:
+            yield
+        finally:
+            self.write_lock = self.WRITE_LOCK_ENABLE
+
     @property
     def present_position(self):
         data = self._read_address(self._PRESENT_POSITION_ADDR, 2)
@@ -842,9 +946,6 @@ class FeetechSMSServo(FeetechServo):
 
     def flush_all(self):
         self.device.flush()
-
-    def check_overload_and_recover(self):
-        pass  # we don't need it yet
 
 
 def find_servos(device, max_id=252, print_progress=False):

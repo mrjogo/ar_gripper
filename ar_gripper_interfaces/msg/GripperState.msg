@@ -33,7 +33,11 @@ float64         effort                   # newtons; on hardware negative while c
 #
 # 0-3 are Robotiq's gOBJ values and keep their numbers; 4 and 5 extend past
 # gOBJ, which has no way to say this.
-uint8 UNKNOWN          = 0  # no command issued yet, or the gripper is not calibrated
+# UNKNOWN covers every start: the driver reports only what it saw its own
+# commands do, so after a start that finds the fingers already closed on
+# something (locked "holding at start") this reads UNKNOWN, not
+# DETECTED_CLOSING, until the first command since the start.
+uint8 UNKNOWN          = 0  # no command issued since this driver started, or the gripper is not calibrated
 uint8 DETECTED_OPENING = 1  # stopped on contact while opening, before the requested position
 uint8 DETECTED_CLOSING = 2  # stopped on contact while closing, before the requested position
 uint8 NO_OBJECT        = 3  # reached the requested position: nothing detected, or the object was lost
@@ -42,4 +46,18 @@ uint8 CLOSING          = 5  # short of a narrower requested position, nothing st
 uint8           object_detection_status
 
 bool            moving
+# The calibration record is valid. A gripper can be calibrated and locked at
+# once (holding at start, a servo fault): the lock is what stops commands.
 bool            calibrated
+
+# Whether the regular channel (the gripper_cmd action) is locked, and why.
+# While locked every goal is rejected. lock_reason is one of the wire names
+# below; it is also what the acknowledge service takes.
+#   "servo not answering", "servo fault", "holding at start"
+#       -> cleared by the acknowledge service (the first two once the cause
+#          has gone); calibration kept.
+#   "not calibrated", "servo changed", "position out of range"
+#       -> cleared only by a successful calibrate.
+bool            locked
+string          lock_reason
+string          lock_detail

@@ -1,10 +1,12 @@
 """Level 2 (characterization): the unchanged feetech/gripper stack emits exactly
 the golden byte traces captured from this branch's baseline.
 
-These tests pin the *current* wire behaviour so the standalone refactor can be
+These tests pin the *current* wire behaviour so the standalone layer can be
 proven byte-identical against the same goldens (see test_standalone.py). They
-exercise only ``ar_gripper.feetech`` / ``ar_gripper.gripper`` (no ROS) and pass
-on the pre-refactor code.
+exercise only ``ar_gripper.feetech`` / ``ar_gripper.gripper`` (no ROS).
+``construct`` and ``ops.calibrate`` were recaptured when start-up became
+read-only checks and calibration became measure-first
+(fixtures/regen_wire_traces.py); the rest are the original captures.
 """
 
 import json
@@ -20,10 +22,23 @@ def _hex(trace):
     return [packet.hex() for packet in trace]
 
 
-def test_construction_handshake_and_init_servo_trace(make_gripper):
-    """FeetechSMSServo handshake + Gripper._init_servo write the golden packets."""
+def test_construction_puts_nothing_on_the_bus(make_gripper):
+    """Building a Gripper reads nothing and writes nothing: no probe, no config."""
     _gripper, fake = make_gripper(servo_id=SID)
+    assert fake.trace == []
+
+
+def test_start_checks_and_configuration_trace(make_gripper):
+    """The read-only start checks, then -- found ready -- the configuration.
+
+    Reads only until the checks are done, and the configuration never writes
+    the torque limit (the old start-up raised it to 100 % with the previous
+    goal still standing, squeezing whatever was in the jaws).
+    """
+    _gripper, fake = make_gripper(servo_id=SID, calibrated=True)
     assert _hex(fake.trace) == GOLDEN["construct"]
+    torque_limit_write = "ffff01050330"
+    assert not any(p.startswith(torque_limit_write) for p in _hex(fake.trace))
 
 
 @pytest.mark.parametrize("name", sorted(GOLDEN["reads"]))
@@ -80,5 +95,5 @@ def test_goto_position_trace(make_gripper):
 def test_calibrate_trace(make_gripper):
     gripper, fake = make_gripper(servo_id=SID, load_sequence=[5, 15, 15, 0])
     fake.trace.clear()
-    assert gripper.calibrate() is True
+    assert gripper.calibrate(jaws_empty=True).success is True
     assert _hex(fake.trace) == GOLDEN["ops"]["calibrate"]

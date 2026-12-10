@@ -1,0 +1,12 @@
+# Maintenance channel: clear the named lock, if its cause allows it.
+#
+# Only "servo not answering", "servo fault" and "holding at start" are cleared
+# this way, and only by naming the lock in force (GripperState.lock_reason).
+# The first two clear only once the cause has gone. Acknowledging keeps the
+# calibration. The remaining start checks run again afterwards, so the gripper
+# may land in another lock (e.g. "not calibrated"); message says which.
+string reason
+---
+# True when the named lock was cleared.
+bool success
+string message
