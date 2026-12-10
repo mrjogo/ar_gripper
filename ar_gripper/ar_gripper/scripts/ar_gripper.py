@@ -183,10 +183,15 @@ class ARGripper:
             # feel a hard stop that reports no force; see
             # isaac_servo.StallDetector.
             result = self._standalone.calibrate(jaws_empty=True)
-            (log.info if result else log.error)(
+            message = (
                 f"Gripper '{gripper_name}' (hardware-free backend) calibrated its "
                 f"model at start: {result.message}"
             )
+            # Separate call sites: see _reply.
+            if result:
+                log.info(message)
+            else:
+                log.error(message)
 
     # -- regular channel helpers -----------------------------------------------------
     def _handle_set_holding_torque(self, request, response):
@@ -208,9 +213,13 @@ class ARGripper:
     def _reply(self, response, success, message):
         response.success = bool(success)
         response.message = message
-        (self._node.get_logger().info if success else self._node.get_logger().warn)(
-            f"{self._name}: {message}"
-        )
+        # One call site per severity: rclpy fixes the severity of each logging
+        # call site on its first call and raises ("Logger severity cannot be
+        # changed between calls") if the same line later logs another one.
+        if success:
+            self._node.get_logger().info(f"{self._name}: {message}")
+        else:
+            self._node.get_logger().warning(f"{self._name}: {message}")
         self._node.publish_status()
         return response
 
@@ -575,10 +584,15 @@ class ARGripperNode(Node):
             "ar_gripper.feetech",
             "ar_gripper.standalone",
         ):
-            # reconnect logging calls which are children of this to the ros log system
-            logging.getLogger(module).addHandler(
-                ConnectPythonLoggingToROS(self.get_logger())
-            )
+            # reconnect logging calls which are children of this to the ros log system.
+            # Replacing, not adding: these module loggers outlive the node, so a
+            # second node in one process (the tests build dozens) would otherwise
+            # print every line once per node ever built.
+            python_logger = logging.getLogger(module)
+            for handler in list(python_logger.handlers):
+                if isinstance(handler, ConnectPythonLoggingToROS):
+                    python_logger.removeHandler(handler)
+            python_logger.addHandler(ConnectPythonLoggingToROS(self.get_logger()))
             # logs sent to children of trigger with a level >= this will be redirected
             # to ROS
             logging.getLogger(module).setLevel(logging.INFO)

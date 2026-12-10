@@ -369,6 +369,90 @@ def test_close_is_refused_while_the_open_drive_is_running(make_node, frozen_cloc
     gripper._handle_finger_service_open(_set_bool(SetBool, False), SetBool.Response())
 
 
+# --------------------------------------------------------------------------- #
+# Accepted and refused replies from the same running node. rclpy fixes the
+# severity of each logging call site on its first call, so a reply helper that
+# logs both outcomes from one line raises inside the service callback on the
+# first reply with the other outcome. Each service gets both, in one process.
+# --------------------------------------------------------------------------- #
+def test_calibrate_service_refuses_then_accepts(make_node):
+    from ar_gripper_interfaces.srv import Calibrate
+
+    def homeable(servo):
+        servo.load_sequence = [5, 15, 15, 0]
+
+    node, _fake, _record = make_node(calibrated=False, setup=homeable)
+    gripper = _gripper(node)
+    refused = gripper._handle_calibrate(Calibrate.Request(), Calibrate.Response())
+    assert refused.success is False
+    request = Calibrate.Request()
+    request.jaws_empty = True
+    accepted = gripper._handle_calibrate(request, Calibrate.Response())
+    assert accepted.success is True, accepted.message
+
+
+def test_acknowledge_service_refuses_then_accepts(make_node):
+    from ar_gripper_interfaces.srv import Acknowledge
+
+    def holding(servo):
+        servo.reg[TORQUE_SWITCH] = 1
+        servo.load_sequence = [-10.0]
+
+    node, _fake, _record = make_node(setup=holding)
+    gripper = _gripper(node)
+    wrong = Acknowledge.Request()
+    wrong.reason = "servo fault"
+    assert gripper._handle_acknowledge(wrong, Acknowledge.Response()).success is False
+    right = Acknowledge.Request()
+    right.reason = "holding at start"
+    accepted = gripper._handle_acknowledge(right, Acknowledge.Response())
+    assert accepted.success is True, accepted.message
+
+
+def test_maintenance_move_service_accepts_then_refuses(make_node):
+    from ar_gripper_interfaces.srv import MaintenanceMove
+
+    node, _fake, _record = make_node()
+    gripper = _gripper(node)
+    request = MaintenanceMove.Request()
+    request.goal_ticks = 3000
+    request.torque = 10.0
+    request.wait_s = 0.0
+    accepted = gripper._handle_maintenance_move(request, MaintenanceMove.Response())
+    assert accepted.success is True, accepted.message
+    request.torque = 0.0
+    refused = gripper._handle_maintenance_move(request, MaintenanceMove.Response())
+    assert refused.success is False
+    assert "refused" in refused.message
+
+
+def test_finger_services_accept_and_refuse_on_one_node(make_node, frozen_clock):
+    from std_srvs.srv import SetBool, Trigger
+
+    node, fake, _record = make_node()
+    gripper = _gripper(node)
+
+    opened = gripper._handle_finger_service_open(
+        _set_bool(SetBool, True), SetBool.Response()
+    )
+    assert opened.success is True, opened.message
+    assert _wait_for(lambda: _moved(fake))
+    again = gripper._handle_finger_service_open(
+        _set_bool(SetBool, True), SetBool.Response()
+    )
+    assert again.success is False
+    refused = gripper._handle_finger_service_close(
+        Trigger.Request(), Trigger.Response()
+    )
+    assert refused.success is False
+    stopped = gripper._handle_finger_service_open(
+        _set_bool(SetBool, False), SetBool.Response()
+    )
+    assert stopped.success is True, stopped.message
+    closed = gripper._handle_finger_service_close(Trigger.Request(), Trigger.Response())
+    assert closed.success is True, closed.message
+
+
 def test_shutting_the_node_down_stops_a_drive_that_is_still_pushing(
     make_node, frozen_clock
 ):
