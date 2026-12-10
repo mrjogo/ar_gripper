@@ -22,7 +22,10 @@ The gripper logic is split so it can be driven with or without ROS:
 ### Published state
 
 `/joint_states` carries the finger position (m) and effort (N) for every
-gripper. `~/gripper_state` (`ar_gripper_interfaces/GripperState`, 5 Hz, latched)
+gripper. Effort is signed by the direction the servo pushes: on hardware a
+close reads negative and an open positive, matching the joint, whose positive
+direction is open. The mock and Isaac backends report contact as positive
+whichever way the fingers move, so compare its size rather than its sign. `~/gripper_state` (`ar_gripper_interfaces/GripperState`, 5 Hz, latched)
 adds what the position alone cannot say: which way the fingers are being sent
 and whether something stopped them on the way (`object_detection_status`), plus
 `moving`, `calibrated`, and `locked` with `lock_reason` / `lock_detail`. It is a level, not an event — a gripper that stopped

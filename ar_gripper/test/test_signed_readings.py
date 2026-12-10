@@ -178,3 +178,14 @@ def test_negative_load_maps_to_negative_effort():
     from ar_gripper.standalone import ARGripperStandalone
 
     assert ARGripperStandalone.percent_to_effort(-4.0) == pytest.approx(-41.65)
+
+
+def test_contact_one_count_under_the_limit_homes_in_one_close(make_gripper):
+    """A stalled close reads the limit (-10.0 %); one count of sag must still count."""
+    gripper, fake = make_gripper(servo_id=SID, load_sequence=[-9.9, 0])
+    fake.trace.clear()
+    assert gripper.calibrate(jaws_empty=True).success is True
+    goal_closed = bytes(
+        [0xFF, 0xFF] + (body := [SID, 5, 0x03, 0x2A, 0xFF, 0x0F]) + [checksum(body)]
+    )
+    assert fake.trace.count(goal_closed) == 1

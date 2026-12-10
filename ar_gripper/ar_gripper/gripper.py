@@ -160,8 +160,11 @@ class Gripper:
     # rather than approximated.
     HOMING_CLOSE = "close"
     HOMING_VARIANTS = (HOMING_CLOSE,)
-    # The load (percent) that counts as the fingers meeting during homing.
-    _CONTACT_LOAD = 10
+    # The load (percent) that counts as the fingers meeting during homing. A
+    # stalled close reads the load register at exactly the torque limit, so the
+    # limit itself has no margin: one count of sag (9.9 %) would read as "not
+    # touching yet".
+    _CONTACT_LOAD = 0.8 * _CALIBRATION_TORQUE
     # Closing moves allowed to find the stop. Each one re-references the count
     # to 2048 and travels to 4095, so three cover more than the whole stroke.
     _HOMING_TRIES = 3
