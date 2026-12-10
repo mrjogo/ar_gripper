@@ -13,6 +13,7 @@ from ar_gripper.calibration import (
     Lock,
     LockReason,
     now_iso,
+    read_hold,
     run_start_checks,
 )
 from ar_gripper.feetech import FeetechSMSServo, ResponseError
@@ -280,6 +281,7 @@ class Gripper:
         if report.ready:
             try:
                 self._configure_servo()
+                self._apply_calibrated_limits()
             except ResponseError as exc:
                 self.latch_fault(exc.value, "writing the configuration")
                 return report
@@ -439,13 +441,9 @@ class Gripper:
                 "acknowledge it once it has cleared"
             )
         try:
-            torque_on = servo.torque_enable
-            load = servo.present_load if torque_on else 0.0
-            if torque_on and load:
-                return refuse(
-                    f"the servo is driving a hold (torque on, load {load:+.1f} %); "
-                    "release it first"
-                )
+            hold = read_hold(servo)
+            if hold.holding:
+                return refuse(f"the servo is driving a hold ({hold}); release it first")
             start = servo.present_position
             offset = servo.position_correction
             offset_raw = servo.position_correction_raw
@@ -580,11 +578,14 @@ class Gripper:
             if not self._wait_for_stop(servo):
                 raise CalibrationError("move to the middle of the stroke timed out")
             servo.reset_current_position()  # ...and now reads 4096
+            # The retreat point now reads 4096, so 4095 (the closing goal and
+            # the max limit) sits _RETREAT_TICKS short of where the fingers
+            # met: an empty close stops there, never pressed into the stop.
             closed_stop = 4096 + (stop_tmp - retreat_tmp)
             servo.goal_position = self._POSITION_MIN
             if not self._wait_for_stop(servo):
                 raise CalibrationError("could not open the fingers")
-            self._set_if_different(servo, "min_position_limit", self._POSITION_MIN)
+            self._apply_calibrated_limits()
             self.set_torque(self.HOLDING_TORQUE)
             new_record = CalibrationRecord(
                 valid=True,
@@ -644,9 +645,13 @@ class Gripper:
         self._release_quietly()
         try:
             reading_tmp = servo.present_position
-            servo.position_correction_raw = offset_raw
-            if servo.position_limits_raw != limits_raw:
-                servo.position_limits_raw = limits_raw
+            # Stored, not just written: the temporary re-zero stored ITS
+            # offset (the re-zero command always does), so a plain write would
+            # bring the temporary one back at the next power cycle.
+            with servo.persistent_writes():
+                servo.position_correction_raw = offset_raw
+                if servo.position_limits_raw != limits_raw:
+                    servo.position_limits_raw = limits_raw
             reading_old = servo.present_position
         except Exception as exc:
             logger.error(f"calibrate {self.name}: could not restore the zero: {exc!r}")
@@ -875,15 +880,12 @@ class Gripper:
         self.nullify("finger service open drive")
         servo = self.servo
         servo.torque_limit = self.FINGER_SERVICE_TORQUE
-        # The three limit registers live in EEPROM, so they are read first and
-        # written only on a change -- the same treatment, and for the same
-        # reason, that ``_configure_servo`` already gives the configuration
-        # registers it writes. ``_calibrate`` writes them outright, which is
-        # fine there because it runs once per bring-up; an open drive may be
-        # stopped and started again more than once in one service session, and
-        # each start would otherwise be three EEPROM writes of values that are
-        # already correct. ``torque_limit`` above is RAM and stays a plain
-        # write.
+        # Working-copy writes only (the write lock stays set), so they are
+        # gone after a power cycle, which brings back the stored calibrated
+        # limits and offset -- harmless, since the record is already nullified
+        # and the next start locks "not calibrated" whatever the registers say.
+        # Read first and written only on a change, because an open drive may
+        # be stopped and started more than once in one service session.
         self._set_if_different(servo, "min_position_limit", 0)
         self._set_if_different(servo, "max_position_limit", self._POSITION_MAX)
         self._set_if_different(servo, "position_correction", 0)
@@ -1061,13 +1063,19 @@ class Gripper:
                 f"{self.MAX_TORQUE}"
             )
 
-        # Don't do unecessary writes to EPROM
-        self._set_if_different(servo, "minimum_startup_force", 5)
-        self._set_if_different(servo, "max_torque", self.MAX_TORQUE)
-        self._set_if_different(servo, "overload_torque", self.OVERLOAD_TORQUE)
-        self._set_if_different(servo, "protection_torque", 20)
-        self._set_if_different(servo, "protection_time", 300)
-        self._set_if_different(servo, "drive_mode", 0)
+        # EEPROM area: read first, written (and stored) only on a change, so a
+        # configured servo gets no writes at all.
+        self._persist_if_different(
+            servo,
+            (
+                ("minimum_startup_force", 5),
+                ("max_torque", self.MAX_TORQUE),
+                ("overload_torque", self.OVERLOAD_TORQUE),
+                ("protection_torque", 20),
+                ("protection_time", 300),
+                ("drive_mode", 0),
+            ),
+        )
 
         servo.drive_speed = 122500
 
@@ -1215,6 +1223,49 @@ class Gripper:
         result = min(result, 100)
         result = max(result, 0)
         return result
+
+    def _apply_calibrated_limits(self):
+        """Verify the calibrated position limits, and store them if they differ.
+
+        Run on the ready path (after every start check has passed) and at the
+        end of a calibration. The open limit is what keeps the racks in mesh:
+        the servo refuses a goal past it. It is stored, not just written,
+        because a plain write to the EEPROM area is lost at the next power
+        cycle (bench: 150 came back 0); and it is verified at every ready start
+        anyway, so a servo that lost it for any other reason gets it back
+        before the first command.
+
+        Deliberately not ``_RETREAT_TICKS`` past 4095 at the closed end: the
+        commit puts 4095 that far short of where the fingers meet, so the
+        servo is never commanded into the closed stop. ``closed_stop_ticks``
+        in the record is a position it can never be commanded to; it is a
+        measurement, kept to check the next calibration against.
+        """
+        return self._persist_if_different(
+            self.servo,
+            (
+                ("min_position_limit", self._POSITION_MIN),
+                ("max_position_limit", self._POSITION_MAX),
+            ),
+        )
+
+    @staticmethod
+    def _persist_if_different(servo, settings):
+        """Store each ``(attribute, value)`` that differs, under one unlock.
+
+        For EEPROM-area registers: see ``FeetechSMSServo.persistent_writes``.
+        Nothing is written -- not even the lock -- when everything matches.
+        """
+        pending = [
+            (attribute, value)
+            for attribute, value in settings
+            if not isclose(getattr(servo, attribute), value)
+        ]
+        if pending:
+            with servo.persistent_writes():
+                for attribute, value in pending:
+                    setattr(servo, attribute, value)
+        return bool(pending)
 
     @staticmethod
     def _set_if_different(servo, attribute, value):

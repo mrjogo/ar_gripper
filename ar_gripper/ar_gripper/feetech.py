@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from threading import Lock
 from time import perf_counter
 
@@ -854,6 +855,24 @@ class FeetechSMSServo(FeetechServo):
         if value not in (self.WRITE_LOCK_DISABLE, self.WRITE_LOCK_ENABLE):
             raise ValueError("Write lock must be 0 or 1.")
         self._write_address(self._LOCK_SIGN_ADDR, [int(value)])
+
+    @contextmanager
+    def persistent_writes(self):
+        """Writes to the EEPROM area (0x00-0x27) inside this block survive a
+        power cycle.
+
+        The servo powers up with the write lock (0x37) set, and while it is set
+        a write to the EEPROM area changes only the working copy: it reads back
+        at once, and is gone after the next power cycle (bench: a min position
+        limit of 150 came back 0). The re-zero command (128 to 0x28) is the one
+        exception -- it stores the zero offset itself. The lock is set again on
+        the way out, also on failure.
+        """
+        self.write_lock = self.WRITE_LOCK_DISABLE
+        try:
+            yield
+        finally:
+            self.write_lock = self.WRITE_LOCK_ENABLE
 
     @property
     def present_position(self):

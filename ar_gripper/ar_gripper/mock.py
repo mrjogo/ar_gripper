@@ -115,6 +115,9 @@ class FakeServo:
     PRESENT_CURRENT = 0x45
     MOVING_SIGN = 0x42
     RESET_MIDPOINT = 128
+    WRITE_LOCK = 0x37
+    EEPROM_END = 0x28  # 0x00..0x27 is the EEPROM area
+    TORQUE_LIMIT = 0x30
 
     CURRENT_LSB_MA = 6.5
     NO_LOAD_CURRENT_MA = 65.0
@@ -148,6 +151,10 @@ class FakeServo:
         # whether the servo answers at all.
         self.error_byte = 0
         self.answering = True
+        # What a power cycle brings back for the EEPROM area (0x00-0x27).
+        # None means "the working copy": taken lazily, at the first write to
+        # that area, so a test that pokes ``reg`` directly sets both.
+        self._stored = None
         self._apply_init_defaults()
 
     @property
@@ -211,6 +218,9 @@ class FakeServo:
         self.reg[0x22] = 20  # protection_torque == 20
         self.reg[0x23] = 30  # protection_time raw*10 == 300
         self.reg[0x21] = 0  # drive_mode == 0
+        self.reg[self.WRITE_LOCK] = 1  # the servo powers up locked
+        self._set_word(0x09, 150)  # min_position_limit: a calibrated stroke
+        self._set_word(0x0B, 4095)  # max_position_limit
         self.reg[0x00 : 0x00 + len(self.MODEL_BYTES)] = bytes(self.MODEL_BYTES)
         self.reg[0x3E] = self.voltage_raw  # present_voltage
         self.reg[0x3F] = self.temperature & 0xFF  # present_temperature
@@ -271,23 +281,57 @@ class FakeServo:
         if self.obstruction_ticks is not None:
             self.obstruction_ticks += shift
 
+    # -- EEPROM area and power cycles ---------------------------------------------------
+    # As measured: with the write lock (0x37) set, a write to 0x00-0x27 changes
+    # only the working copy and is gone after a power cycle; with it clear, the
+    # write is stored. The re-zero command stores its offset either way.
+    def _stored_copy(self):
+        if self._stored is None:
+            self._stored = bytearray(self.reg[: self.EEPROM_END])
+        return self._stored
+
+    def _store(self, addr, n):
+        end = min(addr + n, self.EEPROM_END)
+        if addr < end:
+            self._stored_copy()[addr:end] = self.reg[addr:end]
+
+    def power_cycle(self):
+        """What the servo comes back as: stored EEPROM area, torque off, the
+        torque limit back at max_torque, the write lock set. The position is
+        NOT modelled wrapping; whether it does is an open bench question."""
+        old_offset = self.zero_offset
+        self.reg[: self.EEPROM_END] = self._stored_copy()
+        self._shift_reference(old_offset - self.zero_offset)
+        self.reg[self.TORQUE_SWITCH] = 0
+        self.reg[self.TORQUE_LIMIT : self.TORQUE_LIMIT + 2] = self.reg[0x10:0x12]
+        self.reg[self.WRITE_LOCK] = 1
+
     def write(self, addr, data):
+        if addr < self.EEPROM_END:
+            self._stored_copy()  # snapshot before the first change
         if (
             addr == self.TORQUE_SWITCH
             and len(data) == 1
             and data[0] == self.RESET_MIDPOINT
         ):
             # Overloaded: writing 128 resets the current position to 2048,
-            # by rewriting the zero offset.
+            # by rewriting the zero offset -- and stores it.
+            self._stored_copy()
             self._store_offset(self.zero_offset + self.present_position_value - 2048)
+            self._store(self.POSITION_CORRECTION, 2)
             self._shift_reference(2048 - self.present_position_value)
             return
+        unlocked = self.reg[self.WRITE_LOCK] == 0
         if addr == self.POSITION_CORRECTION and len(data) >= 2:
             old = self.zero_offset
             self.reg[addr : addr + 2] = bytes(data[:2])
+            if unlocked:
+                self._store(addr, 2)
             self._shift_reference(old - self.zero_offset)
             return
         self.reg[addr : addr + len(data)] = bytes(data)
+        if unlocked:
+            self._store(addr, len(data))
         if addr == self.GOAL_POSITION and len(data) >= 2:
             value = data[0] | (data[1] & 0x7F) << 8
             if data[1] & 0x80:

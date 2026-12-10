@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import tempfile
+from collections import namedtuple
 from dataclasses import asdict, dataclass, field
 
 import serial
@@ -229,16 +230,57 @@ class StartCheckReport:
         return "\n".join(self.lines())
 
 
-#: Number of reads the hold check takes. A hold reads at the torque limit on
-#: every read (bench: 100 of 100 over 60 s), idle reads exactly zero; more than
-#: one read only guards against a single garbled reply.
+# What a driven hold looks like (bench): the load reads the torque limit, with
+# the same sign, on every read (100 of 100 over 60 s), and the goal is far from
+# where the fingers stopped (goal 4095, present 1500 on a bottle). Closed and
+# empty with torque on looks different: the fingers reach the goal, and the
+# load jitters around zero in both directions (-6.2, 0, 0, +5.4, +5.4 % at
+# 4094 against a goal of 4095). A hold must show all three of: every read past
+# the threshold, every read the same sign, and the goal out of reach.
+
+#: Number of load reads the hold check takes.
 HOLD_CHECK_READS = 3
 
-#: Smallest |load| (percent) the hold check counts as "driving". The bench read
-#: exactly 0 idle and the torque limit (10 %) holding, so 1 % sits far from
-#: both while keeping a one-count (0.1 %) reading on a servo at rest from
-#: locking the gripper.
+#: Smallest |load| (percent) a read must show to count as "driving".
 HOLD_LOAD_THRESHOLD_PERCENT = 1.0
+
+#: How far (ticks) the goal must sit from the present position for the servo to
+#: be pushing toward something rather than resting at its goal. About 0.4 mm of
+#: finger travel: nothing graspable is that thin.
+HOLD_GOAL_GAP_TICKS = 20
+
+
+class HoldReading(namedtuple("HoldReading", "torque_on loads goal present")):
+    """One read-only look at whether the servo is driving a hold."""
+
+    @property
+    def holding(self):
+        if not self.torque_on:
+            return False
+        signs = {load > 0 for load in self.loads}
+        return (
+            all(abs(load) >= HOLD_LOAD_THRESHOLD_PERCENT for load in self.loads)
+            and len(signs) == 1
+            and abs(self.goal - self.present) > HOLD_GOAL_GAP_TICKS
+        )
+
+    def __str__(self):
+        if not self.torque_on:
+            return "torque off"
+        loads = ", ".join(f"{load:+.1f}" for load in self.loads)
+        return f"torque on, load {loads} %, goal {self.goal}, present {self.present}"
+
+
+def read_hold(servo):
+    """Read (never write) torque, load, goal and position.
+
+    Load, goal and position are read only with torque on: with torque off
+    nothing is being driven, whatever the registers say.
+    """
+    if not servo.torque_enable:
+        return HoldReading(False, (), None, None)
+    loads = tuple(servo.present_load for _ in range(HOLD_CHECK_READS))
+    return HoldReading(True, loads, servo.goal_position, servo.present_position)
 
 
 def run_start_checks(
@@ -322,38 +364,20 @@ def run_start_checks(
 def _checks_after_status(
     servo, record, open_ticks, stroke_ticks, margin_ticks, skip_holding, checks, trip
 ):
-    # 3. Not driving a hold: torque on AND load nonzero. Torque on alone is
-    # not enough -- an idle servo holding position reads torque on, load 0.
+    # 3. Not driving a hold (see HoldReading for the signature). Torque on
+    # alone is not enough -- an idle servo at its goal reads torque on too.
     if skip_holding:
         checks.append(CheckResult(3, "not holding", True, "skipped (acknowledged)"))
     else:
-        torque_on = servo.torque_enable
-        # Load is read only with torque on: with torque off nothing is being
-        # driven, whatever the register says.
-        loads = (
-            [servo.present_load for _ in range(HOLD_CHECK_READS)]
-            if torque_on
-            else [0.0]
-        )
-        load = max(loads, key=abs)
-        if torque_on and abs(load) >= HOLD_LOAD_THRESHOLD_PERCENT:
-            goal = servo.goal_position
-            present = servo.present_position
+        hold = read_hold(servo)
+        if hold.holding:
             return trip(
                 3,
                 "not holding",
-                f"torque on, load {load:+.1f} %, goal {goal}, present {present}; "
-                "torque left exactly as found",
+                f"{hold}; torque left exactly as found",
                 LockReason.HOLDING_AT_START,
             )
-        checks.append(
-            CheckResult(
-                3,
-                "not holding",
-                True,
-                f"torque {'on' if torque_on else 'off'}, load {load:+.1f} %",
-            )
-        )
+        checks.append(CheckResult(3, "not holding", True, str(hold)))
 
     # 4. A record exists and is not nullified.
     if record is None:
@@ -399,7 +423,10 @@ def _checks_after_status(
     # position after power-up, every reading passes, and fingers fully closed
     # would read near 0 -- inside the range, at the OPEN end. So after a power
     # cycle this check proves nothing about which end the fingers are at.
-    # Whether the position wraps at power-up is a bench question still open.
+    #
+    # NOT verified: whether the position reads past 4095 after a power-up near
+    # the closed stop. The one bench power cycle so far was at 4094 (it read
+    # 4091 after), which cannot tell.
     present = servo.present_position
     low = open_ticks - margin_ticks
     high = record.closed_stop_ticks + margin_ticks

@@ -132,11 +132,49 @@ def test_s3_holding_at_start_locks_and_leaves_the_servo_exactly_as_found(rig):
     gripper, servo, fake, store = rig(setup=_hold)
     report = gripper.start_checks()
     assert report.lock.reason is LockReason.HOLDING_AT_START
-    assert "load -10.0 %" in report.lock.detail
+    assert "load -10.0, -10.0, -10.0 %" in report.lock.detail
     assert _writes(fake) == []  # not one write: torque left exactly as found
     assert servo.reg[TORQUE_SWITCH] == 1
     assert gripper.calibrated is True  # calibration kept
     assert store.load().valid is True
+
+
+def _closed_empty(servo, loads=(-6.2, 0.0, 0.0, 5.4, 5.4)):
+    """Closed with nothing in the jaws, torque on, as read off the bench."""
+    servo.reg[TORQUE_SWITCH] = 1
+    servo.load_sequence = list(loads)
+    servo.present_position_value = 4094
+    servo.reg[0x2A] = 4095 & 0xFF
+    servo.reg[0x2B] = (4095 >> 8) & 0x7F
+
+
+def test_s3_closed_and_empty_with_torque_on_is_not_a_hold(rig):
+    """Bench: loads -6.2, 0, 0, +5.4, +5.4 % at 4094 against a goal of 4095."""
+    gripper, _servo, _fake, _store = rig(setup=_closed_empty)
+    report = gripper.start_checks()
+    assert report.ready, report.lines()
+
+
+def test_s3_steady_load_at_the_goal_is_not_a_hold(rig):
+    """Even three same-sign reads past the threshold: the goal is reached."""
+    gripper, _servo, _fake, _store = rig(
+        setup=lambda s: _closed_empty(s, loads=(5.4, 5.4, 5.4))
+    )
+    assert gripper.start_checks().ready
+
+
+def test_s3_a_load_that_changes_sign_is_not_a_hold(rig):
+    gripper, _servo, _fake, _store = rig(
+        setup=lambda s: _hold(s) or setattr(s, "load_sequence", [-10.0, 10.0, -10.0])
+    )
+    assert gripper.start_checks().ready
+
+
+def test_calibrate_is_allowed_closed_and_empty_with_torque_on(rig):
+    gripper, _servo, _fake, _store = rig(setup=_closed_empty)
+    gripper.start_checks()
+    result = gripper.calibrate(jaws_empty=True)
+    assert "driving a hold" not in result.message
 
 
 def test_s3_holding_is_checked_before_the_record(rig):
@@ -588,3 +626,68 @@ def test_report_lines_are_one_per_check_then_the_verdict(rig):
     assert lines[0].startswith("[ok  ] 1. servo answers")
     assert lines[3].startswith("[TRIP] 4. calibration record")
     assert lines[-1] == "=> LOCKED: not calibrated: no record (way out: calibrate)"
+
+
+# --------------------------------------------------------------------------- #
+# What survives a servo power cycle
+# --------------------------------------------------------------------------- #
+LOCK = 0x37
+
+
+def _limits(servo):
+    return (
+        servo.reg[0x09] | servo.reg[0x0A] << 8,
+        servo.reg[0x0B] | servo.reg[0x0C] << 8,
+    )
+
+
+def test_a_plain_write_to_the_eeprom_area_is_lost_at_power_cycle():
+    """The mock models the bench: written with the lock set, gone after."""
+    servo = FakeServo()
+    servo.write(0x09, [0, 0])
+    assert _limits(servo)[0] == 0
+    servo.power_cycle()
+    assert _limits(servo)[0] == 150
+
+
+def test_calibration_survives_a_power_cycle(rig):
+    gripper, servo, fake, _store = rig(record=None, **_with_stop())
+    gripper.start_checks()
+    assert gripper.calibrate(jaws_empty=True), "calibrate failed"
+    offset = servo.zero_offset
+    servo.power_cycle()
+    assert _limits(servo) == (Gripper._POSITION_MIN, Gripper._POSITION_MAX)
+    assert servo.zero_offset == offset
+    assert gripper.start_checks().ready
+
+
+def test_a_ready_start_puts_back_a_lost_open_limit_and_stores_it(rig):
+    def lost(servo):
+        servo._set_word(0x09, 0)  # what the bench read after a power cycle
+
+    gripper, servo, fake, _store = rig(setup=lost)
+    assert gripper.start_checks().ready
+    assert _limits(servo)[0] == Gripper._POSITION_MIN
+    writes = [(p[5], list(p[6:-1])) for p in _writes(fake)]
+    i = writes.index((0x09, [150, 0]))
+    assert writes[i - 1] == (LOCK, [0]) and writes[i + 1] == (LOCK, [1])
+    servo.power_cycle()
+    assert _limits(servo)[0] == Gripper._POSITION_MIN
+
+
+def test_a_ready_start_with_the_limits_in_place_writes_no_lock(rig):
+    gripper, _servo, fake, _store = rig()
+    assert gripper.start_checks().ready
+    assert LOCK not in _write_addresses(fake)
+
+
+def test_a_rejected_calibration_restores_a_zero_that_survives_power_cycle(rig):
+    gripper, servo, _fake, _store = rig(**_with_stop())
+    gripper.start_checks()
+    offset_before = servo.zero_offset
+    servo.obstruction_ticks = 2500  # a bottle between the fingers
+    assert not gripper.calibrate()
+    servo.power_cycle()
+    assert servo.zero_offset == offset_before
+    assert _limits(servo) == (Gripper._POSITION_MIN, Gripper._POSITION_MAX)
+    assert gripper.start_checks().lock is None
