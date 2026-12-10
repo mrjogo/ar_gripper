@@ -160,11 +160,14 @@ class ARGripper:
 
         report = self._standalone.run_start_checks()
         log = self._node.get_logger()
-        if report.ready:
+        # The gripper's lock, not the report's: a configuration write that
+        # fails after every check passed locks it too.
+        lock = self.gripper.lock
+        if lock is None:
             log.info(f"Gripper '{gripper_name}' passed its start checks: ready")
         else:
             log.warn(
-                f"Gripper '{gripper_name}' is LOCKED: {report.lock}. Nothing has "
+                f"Gripper '{gripper_name}' is LOCKED: {lock}. Nothing has "
                 f"moved. See ~/{gripper_name}/describe for every check."
             )
         if (
@@ -459,20 +462,16 @@ class ARGripper:
                 return GripperCommand.Result()
 
             # Locked between acceptance and execution (a fault, a maintenance
-            # call): aborted, never executed.
-            lock = self.gripper.lock
-            if lock is not None:
-                self._node.get_logger().warn(
-                    f"Aborting goal, gripper is locked: {lock}"
-                )
-                with self._goal_lock:
-                    if goal_handle.is_active:
-                        goal_handle.abort()
-                    if self._goal_handle is goal_handle:
-                        self._goal_handle = None
-                return GripperCommand.Result()
-
-            if goal_handle.request.command.max_effort == ARGripperStandalone.MIN_EFFORT:
+            # call): aborted below, never executed. Only noted here -- the
+            # abort takes _goal_lock, which must never be taken while holding
+            # _commanding_lock (_handle_accepted_callback takes them the other
+            # way round).
+            if self.gripper.lock is not None:
+                command_msg = None
+                succeeded = False
+            elif (
+                goal_handle.request.command.max_effort == ARGripperStandalone.MIN_EFFORT
+            ):
                 command_msg = "Release torque"
                 self._node.get_logger().info(f"{command_msg}: start")
                 # Slack fingers are not on their way anywhere, so ~/gripper_state
@@ -509,6 +508,14 @@ class ARGripper:
             if goal_handle.is_cancel_requested:
                 goal_handle.canceled()
                 self._node.get_logger().info("Goal canceled")
+                return GripperCommand.Result()
+
+            if command_msg is None:
+                self._node.get_logger().warn(
+                    f"Aborting goal, gripper is locked: {self.gripper.lock}"
+                )
+                goal_handle.abort()
+                self._goal_handle = None
                 return GripperCommand.Result()
 
             self._node.get_logger().info(

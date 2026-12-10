@@ -276,6 +276,24 @@ def test_s9_not_answering_locks_and_the_driver_stays_up(rig):
     assert accepted and gripper.lock is None
 
 
+def test_s9_dropping_off_the_bus_while_configuring_locks_not_ready(rig):
+    from ar_gripper.feetech import CommunicationError
+
+    gripper, servo, _fake, _store = rig()
+
+    def drop_off():
+        servo.answering = False
+        raise CommunicationError("no reply")
+
+    gripper._configure_servo = drop_off
+    report = gripper.start_checks()
+    assert report.ready  # every read-only check passed ...
+    assert (
+        gripper.lock.reason is LockReason.SERVO_NOT_ANSWERING
+    )  # ... the write did not
+    assert "writing the configuration" in gripper.lock.detail
+
+
 def test_s10_a_different_zero_offset_nullifies_servo_changed(rig):
     record = valid_record_for(FakeServo())
     record.zero_offset = -277

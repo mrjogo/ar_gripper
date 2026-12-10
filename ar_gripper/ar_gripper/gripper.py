@@ -283,6 +283,12 @@ class Gripper:
             except ResponseError as exc:
                 self.latch_fault(exc.value, "writing the configuration")
                 return report
+            except NO_ANSWER_ERRORS as exc:
+                self._lock = Lock(
+                    LockReason.SERVO_NOT_ANSWERING,
+                    f"stopped answering while writing the configuration ({exc})",
+                )
+                return report
             self._ever_ready = True
         return report
 
