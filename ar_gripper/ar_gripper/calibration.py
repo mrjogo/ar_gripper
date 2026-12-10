@@ -234,6 +234,12 @@ class StartCheckReport:
 #: one read only guards against a single garbled reply.
 HOLD_CHECK_READS = 3
 
+#: Smallest |load| (percent) the hold check counts as "driving". The bench read
+#: exactly 0 idle and the torque limit (10 %) holding, so 1 % sits far from
+#: both while keeping a one-count (0.1 %) reading on a servo at rest from
+#: locking the gripper.
+HOLD_LOAD_THRESHOLD_PERCENT = 1.0
+
 
 def run_start_checks(
     servo, record, open_ticks, stroke_ticks, margin_ticks, skip_holding=False
@@ -330,7 +336,7 @@ def _checks_after_status(
             else [0.0]
         )
         load = max(loads, key=abs)
-        if torque_on and any(loads):
+        if torque_on and abs(load) >= HOLD_LOAD_THRESHOLD_PERCENT:
             goal = servo.goal_position
             present = servo.present_position
             return trip(
@@ -381,6 +387,19 @@ def _checks_after_status(
     )
 
     # 6. Position within the stroke, plus a margin either side.
+    #
+    # What this can catch: a reading off the end of the stroke while the
+    # servo's position count is continuous with the one calibration measured
+    # (no power loss since), e.g. a finger pushed past its stop or a slipped
+    # rack in the powered servo.
+    #
+    # What it cannot: the accepted range, [open - margin, closed_stop +
+    # margin], is wider than one encoder turn (4096 ticks), and the committed
+    # closed stop reads just above 4096. If the servo reports a single-turn
+    # position after power-up, every reading passes, and fingers fully closed
+    # would read near 0 -- inside the range, at the OPEN end. So after a power
+    # cycle this check proves nothing about which end the fingers are at.
+    # Whether the position wraps at power-up is a bench question still open.
     present = servo.present_position
     low = open_ticks - margin_ticks
     high = record.closed_stop_ticks + margin_ticks

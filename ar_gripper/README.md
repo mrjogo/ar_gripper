@@ -103,6 +103,19 @@ empty, and that statement also accepts a stop outside the tolerance.
 ros2 service call /ar_gripper/primary/describe std_srvs/srv/Trigger
 ```
 
+### Upgrading from the saved-position driver
+
+Earlier versions homed at every start and kept only a saved position
+(`servo_position.json`). That file is ignored: there is no calibration record
+yet, so every existing installation comes up locked "not calibrated" and
+nothing moves. This is intended. With nothing between the fingers, calibrate
+once, either through the running driver (next section) or, with the driver
+stopped:
+
+```bash
+python3 -m ar_gripper.gripper_check calibrate --jaws-empty
+```
+
 ### First calibration, or after the fingers were refitted
 
 Make sure nothing is between the fingers, then:

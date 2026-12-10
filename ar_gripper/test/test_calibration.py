@@ -107,6 +107,27 @@ def test_s2_valid_record_is_ready_and_nothing_moves(rig):
     assert not {0x2A, TORQUE_SWITCH, 0x30} & set(_write_addresses(fake))
 
 
+def test_s2_a_configured_servo_gets_no_eeprom_writes(rig):
+    # The mock holds what the bench servo reads back, e.g. protection_time
+    # register 30 (10 ms units) for the configured 300 ms: an unchanged
+    # configuration must not rewrite EEPROM at every start.
+    gripper, _servo, fake, _store = rig()
+    assert gripper.start_checks().ready
+    eeprom = {0x10, 0x18, 0x21, 0x22, 0x23, 0x24}
+    assert not eeprom & set(_write_addresses(fake))
+
+
+def test_s3_a_one_count_load_at_rest_is_not_a_hold(rig):
+    gripper, _servo, _fake, _store = rig(setup=lambda s: _hold(s, load=0.1))
+    report = gripper.start_checks()
+    assert report.ready, report.lines()
+
+
+def test_s3_a_load_at_the_threshold_is_a_hold(rig):
+    gripper, _servo, _fake, _store = rig(setup=lambda s: _hold(s, load=-1.0))
+    assert gripper.start_checks().lock.reason is LockReason.HOLDING_AT_START
+
+
 def test_s3_holding_at_start_locks_and_leaves_the_servo_exactly_as_found(rig):
     gripper, servo, fake, store = rig(setup=_hold)
     report = gripper.start_checks()
